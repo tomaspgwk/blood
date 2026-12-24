@@ -124,7 +124,11 @@ test "ReadPipeChild read_within preserves empty cap, handles nonblocking timeout
     }
 }
 
+@overflow(wrap)
 fn check_read_within_blocking_entries() -> i32 {
+    // Below a C frame a job waits on its thread, where the entries count.
+    std.rt.task_tls_write(std.rt.TLS_C_FRAMES, std.rt.task_tls_read(std.rt.TLS_C_FRAMES) + 1)
+    defer std.rt.task_tls_write(std.rt.TLS_C_FRAMES, std.rt.task_tls_read(std.rt.TLS_C_FRAMES) - 1)
     provide { std.sys.SystemProcess, std.os.Libc } {
         let buf = std.bytes.Bytes.new()
         let ok0: Result<std.sys.ReadPipeChild, std.sys.IoError> = try posix_sh_child("printf a; sleep 2")

@@ -24,6 +24,8 @@ priv fn read_fd_until(
     if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, program) }
     let fds = std.os.poll_batch(fd, std.os.POLLIN)
     let blocks = deadline > now
+    let waited: Option<NetWait> = if blocks { try { .Some(net_wait_readable(fd, false, deadline)?) } catch { std.os.Errno { .. } => .None } } else { .None }
+    defer if waited is .Some(w) { net_wait_done(w) }
     let tok = if blocks { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }
     defer std.rt.exit_blocking(tok)
     loop {

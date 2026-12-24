@@ -97,6 +97,8 @@ pub fn std.sys.ReadPipeChild.read_some(mut c: std.sys.ReadPipeChild, mut into: s
         return 0u64
     };
     let fd: std.os.Fd = std.os.from_raw(raw);
+    // An error shows again in the read.
+    let ready: std.Option<NetWait> = try { std.Option.Some { value: provide { std.os.Libc } { net_wait_readable(raw, false)? } } } catch { std.os.Errno { .. } => std.Option.None };
     let got: std.Result<u64, i32> = {
         let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
         defer std.rt.exit_blocking(tok);
@@ -121,6 +123,7 @@ pub fn std.sys.ReadPipeChild.read_some(mut c: std.sys.ReadPipeChild, mut into: s
             std.os.Errno { code } => std.Result.Err(code),
         }
     };
+    if ready is .Some(w) { net_wait_done(w) };
     let _ = std.os.into_raw(move fd);
     match got {
         std.Result.Ok(n) => {

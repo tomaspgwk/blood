@@ -232,6 +232,35 @@ test "a queue of descriptors is waited for like one, until its timeout or an eve
     }
 }
 
+test "jobs that wait for the output of a child need no thread of their own" {
+    let jobs: u64 = 16
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let ids: Vec<u64> = [i for i in 0..jobs]
+        let moved = std.tasks.par_map(ids.view_of(), |i: u64| -> Option<bool> {
+            let argv: Vec<std.bytes.Bytes> = []
+            for word in ["/bin/sh", "-c", "sleep 0.1; printf x"] {
+                let one = std.bytes.Bytes.new()
+                one.push_str(word)
+                argv.push(move one)
+            }
+            let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true }
+            let child = try { std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), options)? } catch { _ => return .None }
+            defer std.sys.ReadPipeChild.abort(move child)
+            let buf = std.bytes.Bytes.new()
+            let n = try { if i % 2 == 0 { child.read_some(mut buf)? } else { child.read_within(mut buf, 30_000_000_000)? } } catch { _ => 0 }
+            if n == 1 && buf.byte(0) == 'x' { .Some(tls_get(TLS_STACK) != 0 && stack_moved()) } else { .None }
+        })
+        let left: u64 = 0
+        for one in moved {
+            assert one is .Some(_)
+            if one is .Some(true) { left = left + 1 }
+        }
+        // The thread that began the map waits for its own item.
+        assert left == 0 || left + 2 > jobs
+    }
+}
+
 test "a wait on a queue lasts as long as asked beside jobs that compute" {
     if std.os.target_os() == 3 { return }
     provide { std.sys.Poll.Live, std.tasks.PoolTasks } {
