@@ -1,0 +1,226 @@
+/// Jobs in the private end of a deque ([[lane_fork]]). Where no lane opens the same programs run through the
+/// public end, and only what they answer is checked.
+namespace std.rt;
+
+/// Whether this build's pool opens lanes at all. Ask it in a pool that already ran something.
+priv fn lanes_here() -> bool {
+    let page = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0)
+    let lot = if page == 0 { 0 } else { stack_lot(page) }
+    lot != 0 && pool_ld(lot + LOT_TURN_STATE) == TURN_YES && pool_ld(page + POOL_SPAWNED_OFF) > 1
+}
+
+/// Runs `body` as a job of a worker, with that worker's lane open where there are lanes. Its answer, and whether the
+/// lane was open.
+priv fn in_lane(body: || -> u64) -> (u64, bool) needs { std.tasks.Tasks } {
+    let taken = std.sync.Atomic.new<u64>(0)
+    let wide = std.tasks.Tasks.width() > 1
+    scope {
+        let t: std.tasks.Task<(u64, bool), std.tasks.NoError> = fork {
+            let _ = taken.fetch_add(1, .AcqRel)
+            let open = lane_warm()
+            (body(), open)
+        }
+        // The caller takes no job before a worker did.
+        if wide { let _ = lane_compute(taken, 1) }
+        t.join_ok()
+    }
+}
+
+/// Forks and joins until this thread's lane is open. Whether it is.
+priv fn lane_warm() -> bool needs { std.tasks.Tasks } {
+    for _ in 0..20_000u64 {
+        let one: u64 = scope {
+            let t: std.tasks.Task<u64, std.tasks.NoError> = fork { 1u64 }
+            let u: std.tasks.Task<u64, std.tasks.NoError> = fork { 2u64 }
+            u.join_ok() + t.join_ok()
+        }
+        if one != 3 || tls_get(TLS_LANE) != 0 { break }
+    }
+    tls_get(TLS_LANE) != 0
+}
+
+/// Computes, without a call that forks, joins or waits, until `n` jobs came to `here`. How many did.
+priv fn lane_compute(here: std.sync.Atomic<u64>, n: u64) -> u64 {
+    let start = std.rt.monotonic_ns()
+    while here.load(.Acquire) < n && std.rt.monotonic_ns() - start < 5_000_000_000 {}
+    here.load(.Acquire)
+}
+
+test "a thread that forks and joins over and over opens its lane" {
+    provide { std.tasks.PoolTasks } {
+        let (_, open) = in_lane(|| -> u64 { 0 })
+        assert open || !lanes_here()
+    }
+}
+
+test "the jobs of a thread that only computes reach the idle ones" {
+    provide { std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 3 { return }
+        for _ in 0..50u64 {
+            let here = std.sync.Atomic.new<u64>(0)
+            let (came, _) = in_lane(|| -> u64 {
+                scope {
+                    let a: std.tasks.Task<(), std.tasks.NoError> = fork { let _ = here.fetch_add(1, .AcqRel); }
+                    let b: std.tasks.Task<(), std.tasks.NoError> = fork { let _ = here.fetch_add(1, .AcqRel); }
+                    let n = lane_compute(here, 2)
+                    a.join_ok()
+                    b.join_ok()
+                    n
+                }
+            })
+            assert came == 2 && std.sync.Atomic.into_inner(move here) == 2
+        }
+    }
+}
+
+test "a job that had a lane before it waited has one after" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (kept, open) = in_lane(|| -> u64 {
+            let kept: u64 = 0
+            for _ in 0..20u64 {
+                if !lane_warm() { break }
+                // The join waits only for a job that another thread took.
+                let here = std.sync.Atomic.new<u64>(0)
+                let open: bool = scope {
+                    let t: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                        let _ = here.fetch_add(1, .AcqRel)
+                        std.sys.Clock.sleep(std.time.Duration { ns: 300_000 })
+                        1u64
+                    }
+                    let _ = lane_compute(here, 1)
+                    t.join_ok() == 1 && tls_get(TLS_LANE) != 0
+                }
+                if open { kept = kept + 1 }
+            }
+            kept
+        })
+        assert !open || kept > 0
+    }
+}
+
+test "a lane keeps up to two jobs of a code whose jobs thieves finish at once, and no others" {
+    let d = r5_zero_buf(DQ_BYTES + (RING_SLOTS << 6))
+    defer rt_free(d)
+    let ring = d + DQ_BYTES
+    rt_store_u64(d, DQ_RING, ring)
+    for i in 0..4u64 { pool_st(ring + (i << 6) + JOB_CODE, 7000 + i / 3) }
+
+    pool_st(d + DQ_LANE, 1)
+    assert lane_hides(d)
+    lane_note_short(d, 7000)
+    assert lane_short(d) && !lane_hides(d)
+    pool_st(d + DQ_LANE, 2)
+    assert lane_short(d)
+    pool_st(d + DQ_LANE, 3)
+    assert !lane_short(d) && lane_hides(d)
+    // The oldest is the one a thief would take.
+    pool_st(d + DQ_BOTTOM, 3)
+    pool_st(d + DQ_LANE, 4)
+    assert !lane_short(d)
+    // A job that waited is of no code.
+    lane_note_short(d, STACK_JOB)
+    assert pool_ld(d + DQ_SHORT) == 7000
+}
+
+/// Three jobs joined oldest first, newest next, with the middle one last.
+priv fn lane_mixed(n: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let a: std.tasks.Task<u64, std.tasks.NoError> = fork { n + 1 }
+        let b: std.tasks.Task<(u64, u64, u64), std.tasks.NoError> = fork { (n, n + 1, n + 2) }
+        let c: std.tasks.Task<str, std.tasks.NoError> = fork { "job $n" }
+        let first = a.join_ok()
+        let text = c.join_ok()
+        let (x, y, z) = b.join_ok()
+        first + x + y + z + text.len()
+    }
+}
+
+test "joins in any order find the right job, whatever its result is" {
+    provide { std.tasks.PoolTasks } {
+        let (right, _) = in_lane(|| -> u64 {
+            let right: u64 = 0
+            for n in 100..4_100u64 { if lane_mixed(n) == 4 * n + 4 + "job $n".len() { right = right + 1 } }
+            right
+        })
+        assert right == 4_000
+    }
+}
+
+/// A tree whose leaves compute for very different times, so that some of its jobs move and most do not.
+priv fn lane_tree(depth: u64, id: u64) -> u64 needs { std.tasks.Tasks } {
+    if depth == 0 {
+        let x = id
+        for _ in 0..(if id % 61 == 0 { 20_000 } else { 20u64 }) { x = std.u64.black_box(x) }
+        return x
+    }
+    scope {
+        let left: std.tasks.Task<u64, std.tasks.NoError> = fork { lane_branch(depth - 1, id * 2) }
+        let right = lane_tree(depth - 1, id * 2 + 1)
+        left.join_ok() + right
+    }
+}
+priv fn lane_branch(depth: u64, id: u64) -> u64 needs { std.tasks.Tasks } { lane_tree(depth, id) }
+
+test "a tree whose jobs partly move adds up on every run" {
+    provide { std.tasks.PoolTasks } {
+        // The leaves are 4096 ..= 8191.
+        for _ in 0..40u64 { assert lane_tree(12, 1) == 4096 * (4096 + 8191) / 2 }
+    }
+}
+
+/// Whether the only task of a scope under a cancelled one sees the cancel, when its parent runs it at the join
+/// and when it computes until another thread did.
+priv fn lane_lone_sees_cancel(moves: bool) -> bool needs { std.tasks.Tasks } {
+    let here = std.sync.Atomic.new<u64>(0)
+    scope {
+        std.tasks.scope_token().cancel()
+        let seen: bool = scope {
+            let t: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let _ = here.fetch_add(1, .AcqRel)
+                std.tasks.scope_cancelled()
+            }
+            if moves { let _ = lane_compute(here, 1) }
+            t.join_ok()
+        }
+        seen
+    }
+}
+
+test "the only task of a scope sees the cancel of the scope around it, on either thread" {
+    provide { std.tasks.PoolTasks } {
+        let wide = std.tasks.Tasks.width() > 1
+        for _ in 0..50u64 {
+            let (seen, _) = in_lane(|| -> u64 { if lane_lone_sees_cancel(false) { 1 } else { 0 } })
+            let (moved, _) = in_lane(|| -> u64 { if !wide || lane_lone_sees_cancel(true) { 1 } else { 0 } })
+            assert seen == 1 && moved == 1
+        }
+    }
+}
+
+/// Cancels a scope with 16 jobs that nobody joined yet, then forks one more. How many of them ended, and 100 if the
+/// last one saw the cancel or never ran.
+priv fn lane_cancelled() -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.with_capacity(16)
+        for _ in 0..16u64 {
+            let t: std.tasks.Task<bool, std.tasks.NoError> = fork { std.tasks.scope_cancelled() }
+            jobs.push_linear(move t)
+        }
+        std.tasks.scope_token().cancel()
+        let after: std.tasks.Task<bool, std.tasks.NoError> = fork { std.tasks.scope_cancelled() }
+        let n: u64 = match after.join() { .Ok(seen) => if seen { 100 } else { 0 }, .Err(_) => 100 }
+        for t in move jobs { if t.join() is .Ok(_) | .Err(_) { n = n + 1 } }
+        n
+    }
+}
+
+test "a cancel reaches jobs that wait in a lane" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..200u64 {
+            let (n, _) = in_lane(|| -> u64 { lane_cancelled() })
+            assert n == 116
+        }
+    }
+}
+
+namespace std;

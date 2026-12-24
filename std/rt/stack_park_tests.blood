@@ -1,0 +1,432 @@
+/// Jobs that wait without a thread. In a build where no job may leave its thread (`--dev`, another host) the
+/// same programs run with blocked threads, and only what they answer is checked.
+namespace std.rt;
+
+/// Whether a job of this build may wait off its thread, asked by one that just did.
+priv fn off_thread_here() -> bool { tls_get(TLS_STACK) != 0 && stack_moved() }
+
+priv fn doze(us: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: us.to_i64() * 1000 }) }
+
+test "many sleeping jobs need no thread of their own" {
+    let jobs: u64 = 2000
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for _ in 0..6u64 {
+            let start = std.rt.monotonic_ns()
+            let moved: u64 = scope {
+                let all: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.with_capacity(jobs)
+                for _ in 0..jobs {
+                    let t: std.tasks.Task<bool, std.tasks.NoError> = fork { doze(50_000); off_thread_here() }
+                    all.push_linear(move t)
+                }
+                let n: u64 = 0
+                for t in move all { if t.join_ok() { n = n + 1 } }
+                n
+            }
+            let took = std.rt.monotonic_ns() - start
+            // Only a job the joining thread ran itself keeps a thread.
+            assert moved == 0 || (moved + 200 > jobs && took < 1_000_000_000)
+        }
+    }
+}
+
+priv fn wait_with_locals(i: u64) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let words: Vec<str> = Vec.with_capacity(8)
+    for k in 0..8u64 { words.push("job $i word $k") }
+    doze(200 + i * 7)
+    let kids: u64 = scope {
+        let a: std.tasks.Task<u64, std.tasks.NoError> = fork { doze(100); i * 2 }
+        doze(50)
+        let b: std.tasks.Task<u64, std.tasks.NoError> = fork { i * 3 }
+        a.join_ok() + b.join_ok()
+    }
+    let len: u64 = 0
+    for w in words { len = len + w.len() }
+    kids + len
+}
+
+test "a job keeps its locals, its scope and its buffers across a wait" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let sums: Vec<u64> = scope {
+            let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(64)
+            for i in 0..64u64 {
+                let t: std.tasks.Task<u64, std.tasks.NoError> = fork { wait_with_locals(i) }
+                all.push_linear(move t)
+            }
+            let out: Vec<u64> = Vec.with_capacity(64)
+            for t in move all { out.push(t.join_ok()) }
+            out
+        }
+        for i in 0..64u64 {
+            let word: u64 = if i < 10 { 12 } else { 13 }
+            assert sums[i] == i * 5 + word * 8
+        }
+    }
+}
+
+test "a wait ends at its deadline or when its word changes, whichever comes first" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let word = std.sync.Atomic.new<u32>(0)
+        let (late, early): (u64, u64) = scope {
+            let a: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                let never = std.sync.Atomic.new<u32>(0)
+                let t0 = std.rt.monotonic_ns()
+                park_point(std.rt.atomic_addr<u32>(never), 0, .Some(5_000_000))
+                std.rt.monotonic_ns() - t0
+            }
+            let b: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                let t0 = std.rt.monotonic_ns()
+                while word.load(.Acquire) == 0 { park_point(std.rt.atomic_addr<u32>(word), 0, .Some(5_000_000_000)) }
+                std.rt.monotonic_ns() - t0
+            }
+            doze(3000)
+            word.store(1, .SeqCst)
+            std.rt.wake_all_u32(std.rt.atomic_addr<u32>(word))
+            (a.join_ok(), b.join_ok())
+        }
+        assert late >= 5_000_000
+        assert early < 2_000_000_000
+    }
+}
+
+test "a wake that finds the word unchanged does not cut a timed wait short" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let word = std.sync.Atomic.new<u32>(0)
+        let addr = std.rt.atomic_addr<u32>(word)
+        let took: u64 = scope {
+            let a: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                let t0 = std.rt.monotonic_ns()
+                park_point(addr, 0, .Some(20_000_000))
+                std.rt.monotonic_ns() - t0
+            }
+            for _ in 0..20u64 {
+                doze(500)
+                std.rt.wake_all_u32(addr)
+            }
+            a.join_ok()
+        }
+        assert took >= 20_000_000 && took < 1_000_000_000
+    }
+}
+
+/// Side `side` of two that raise `turn` by one each, in turns; some of its waits have a deadline.
+priv fn take_turns(turn: std.sync.Atomic<u32>, side: u32, rounds: u32) {
+    for r in 0..rounds {
+        loop {
+            let v = turn.load(.Acquire)
+            if v == r * 2 + side { break }
+            let limit: std.Option<u64> = if (r & 7) == 0 { .Some(2000) } else { .None }
+            park_point(std.rt.atomic_addr<u32>(turn), v, limit)
+        }
+        let _ = turn.fetch_add(1, .SeqCst)
+        std.rt.wake_all_u32(std.rt.atomic_addr<u32>(turn))
+    }
+}
+
+test "wakes that race with deadlines and with each other are never lost" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let turn = std.sync.Atomic.new<u32>(0)
+        let rounds: u32 = 20_000
+        scope {
+            let a: std.tasks.Task<(), std.tasks.NoError> = fork { take_turns(turn, 0, rounds) }
+            let b: std.tasks.Task<(), std.tasks.NoError> = fork { take_turns(turn, 1, rounds) }
+            a.join_ok()
+            b.join_ok()
+        }
+        assert turn.load(.Acquire) == rounds * 2
+    }
+}
+
+/// Whether the running job is on a stack that slot 0's thread lent it.
+priv fn guest_here() -> bool {
+    let rec = tls_get(TLS_STACK)
+    rec != 0 && rt_load_u64(rec, SR_SLOT) == 0
+}
+
+@timeout(ms: 60000)
+test "a sleep of a job that the joining thread took ends while every other thread sleeps" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        // A worker often comes first.
+        let guests: u64 = 0
+        for round in 0..4_000u64 {
+            if round >= 200 && guests > 4 { break }
+            guests = guests + scope {
+                let a: std.tasks.Task<bool, std.tasks.NoError> = fork { let g = guest_here(); doze(200 + round % 200 * 7); g }
+                let b: std.tasks.Task<bool, std.tasks.NoError> = fork { let g = guest_here(); doze(900); g }
+                let c: std.tasks.Task<bool, std.tasks.NoError> = fork { let g = guest_here(); doze(1500); g }
+                let n: u64 = 0
+                if c.join_ok() { n = n + 1 }
+                if a.join_ok() { n = n + 1 }
+                if b.join_ok() { n = n + 1 }
+                n
+            }
+        }
+        let page = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0)
+        assert guests != 0 || page == 0 || stack_lot(page) == 0
+    }
+}
+
+/// Sends a word back and forth until `stop`. How often it came back.
+priv fn chatter(there: std.sync.Channel<u64>, back: std.sync.Channel<u64>, stop: std.sync.Atomic<u32>) -> u64 {
+    let n: u64 = 0
+    while stop.load(.Acquire) == 0 {
+        if !there.send(n).is_ok() { break }
+        let _ = back.recv() ?? break
+        n = n + 1
+    }
+    std.sync.Channel.close(there)
+    n
+}
+priv fn echo(there: std.sync.Channel<u64>, back: std.sync.Channel<u64>) {
+    loop {
+        let v = there.recv() ?? break
+        let _ = back.send(v)
+    }
+}
+priv fn chat_pair(stop: std.sync.Atomic<u32>) -> u64 needs { std.tasks.Tasks } {
+    let there = std.sync.Channel.new<u64>(1)
+    let back = std.sync.Channel.new<u64>(1)
+    let n: u64 = scope {
+        let e: std.tasks.Task<(), std.tasks.NoError> = fork { echo(there, back) }
+        let n = chatter(there, back, stop)
+        e.join_ok()
+        n
+    }
+    std.sync.Channel.release<u64>(move there)
+    std.sync.Channel.release<u64>(move back)
+    n
+}
+
+@timeout(ms: 60000)
+test "pairs that only talk to each other all get turns, and so do a sleeper and a job that computes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let stop = std.sync.Atomic.new<u32>(0)
+        let pairs = 3 * std.tasks.Tasks.width() + 1
+        let (counts, slept, sum): (Vec<u64>, u64, u64) = scope {
+            let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(pairs)
+            for _ in 0..pairs {
+                let t: std.tasks.Task<u64, std.tasks.NoError> = fork { chat_pair(stop) }
+                all.push_linear(move t)
+            }
+            let sleeper: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                let start = std.rt.monotonic_ns()
+                for _ in 0..20u64 { doze(1000) }
+                std.rt.monotonic_ns() - start
+            }
+            let computer: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                let x: u64 = 0
+                for i in 0..2_000_000u64 { x = std.u64.black_box(x) + (i & 1) }
+                x
+            }
+            let sum = computer.join_ok()
+            let slept = sleeper.join_ok()
+            doze(100_000)
+            stop.store(1, .SeqCst)
+            let counts: Vec<u64> = Vec.with_capacity(pairs)
+            for t in move all { counts.push(t.join_ok()) }
+            (counts, slept, sum)
+        }
+        assert sum == 1_000_000 && slept >= 20_000_000 && slept < 5_000_000_000
+        assert counts.len() == pairs
+        for i in 0..pairs { assert counts[i] > 0 }
+    }
+}
+
+/// Talks to a peer until `stop` and counts in `n` how often it answered.
+priv fn counted_pair(n: std.sync.Atomic<u64>, stop: std.sync.Atomic<u32>) needs { std.tasks.Tasks } {
+    let there = std.sync.Channel.new<u64>(1)
+    let back = std.sync.Channel.new<u64>(1)
+    scope {
+        let e: std.tasks.Task<(), std.tasks.NoError> = fork { echo(there, back) }
+        while stop.load(.Acquire) == 0 {
+            if !there.send(0).is_ok() { break }
+            let _ = back.recv() ?? break
+            let _ = n.fetch_add(1, .AcqRel)
+        }
+        std.sync.Channel.close(there)
+        e.join_ok()
+    }
+    std.sync.Channel.release<u64>(move there)
+    std.sync.Channel.release<u64>(move back)
+}
+
+priv fn compute_for(ns: u64) {
+    let start = std.rt.monotonic_ns()
+    while std.rt.monotonic_ns() - start < ns { chain_compute(1000) }
+}
+
+priv fn answers(n: std.sync.Atomic<u64>) -> u64 { n.load(.Acquire) }
+
+/// Pairs that talk, at first beside jobs that compute, so that more threads take some up than may go on afterwards.
+/// How many of the pairs then stand still for five seconds.
+priv fn pairs_left_behind() -> i32 needs { std.tasks.Tasks, std.sys.Clock } {
+    let stop = std.sync.Atomic.new<u32>(0)
+    let counts: Vec<std.sync.Atomic<u64>> = [std.sync.Atomic.new<u64>(0) for _ in 0..24u64]
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(24)
+        for i in 0..24u64 {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { counted_pair(counts[i], stop) }
+            all.push_linear(move t)
+        }
+        scope {
+            let a: std.tasks.Task<(), std.tasks.NoError> = fork { compute_for(300_000_000) }
+            let b: std.tasks.Task<(), std.tasks.NoError> = fork { compute_for(300_000_000) }
+            let c: std.tasks.Task<(), std.tasks.NoError> = fork { compute_for(300_000_000) }
+            let d: std.tasks.Task<(), std.tasks.NoError> = fork { compute_for(300_000_000) }
+            a.join_ok(); b.join_ok(); c.join_ok(); d.join_ok()
+        }
+        doze(50_000)
+        let before: Vec<u64> = [answers(counts[i]) for i in 0..24u64]
+        let start = std.rt.monotonic_ns()
+        let still: i32 = loop {
+            doze(20_000)
+            let n: i32 = 0
+            for i in 0..24u64 { if answers(counts[i]) == before[i] { n = n + 1 } }
+            if n == 0 || std.rt.monotonic_ns() - start > 5_000_000_000 { break n }
+        }
+        stop.store(1, .SeqCst)
+        for t in move all { t.join_ok() }
+        still
+    }
+}
+
+@timeout(ms: 60000)
+test "jobs of a thread that lost its place get turns although every other thread has work of its own" {
+    let cpus = std.rt.cpu_count()
+    if cpus < 4 { return }
+    for _ in 0..6u64 {
+        assert fresh_pool_child(cpus, 4, || -> i32 {
+            provide { std.tasks.PoolTasks, std.sys.Clock.Live } { pairs_left_behind() }
+        })? == 0i32
+    }
+}
+
+/// Computes: a thread that stands still gets no further.
+priv fn chain_compute(steps: u64) { for i in 0..steps { let _ = std.u64.black_box(i) } }
+
+/// Sends `n` items from a job through four that each compute `steps` per item to the caller. How long it took.
+priv fn chain_run(n: u64, steps: u64) -> u64 needs { std.tasks.Tasks } {
+    let chans: Vec<std.sync.Channel<u64>> = [std.sync.Channel.new<u64>(64) for _ in 0..5u64]
+    let start = std.rt.monotonic_ns()
+    let sum: u64 = scope {
+        let stages: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(4)
+        for k in 0..4u64 {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                loop {
+                    let v = chans[k].recv() ?? break
+                    chain_compute(steps)
+                    let _ = chans[k + 1].send(v)
+                }
+                chans[k + 1].close()
+            }
+            stages.push_linear(move t)
+        }
+        let feeder: std.tasks.Task<(), std.tasks.NoError> = fork {
+            for i in 0..n { let _ = chans[0].send(i) }
+            chans[0].close()
+        }
+        let sum: u64 = 0
+        loop { let v = chans[4].recv() ?? break; sum = sum + v }
+        feeder.join_ok()
+        for t in move stages { t.join_ok() }
+        sum
+    }
+    let took = std.rt.monotonic_ns() - start
+    for c in move chans { std.sync.Channel.release<u64>(move c) }
+    if sum == n * (n - 1) / 2 { took } else { std.u64.MAX }
+}
+
+/// The same work as `chains` times [[chain_run]] by jobs that wait for nobody. How long it took.
+priv fn chain_alone(chains: u64, n: u64, steps: u64) -> u64 needs { std.tasks.Tasks } {
+    let start = std.rt.monotonic_ns()
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(4 * chains)
+        for _ in 0..4 * chains {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { for _ in 0..n { chain_compute(steps) } }
+            all.push_linear(move t)
+        }
+        for t in move all { t.join_ok() }
+    }
+    std.rt.monotonic_ns() - start
+}
+
+/// The longest run of two chains, in runs of [[chain_alone]] right before and after it, whichever took longer on a busy
+/// host, out of up to twelve in ten seconds.
+priv fn chain_worst() -> i32 {
+    let worst: u64 = 0
+    let start = std.rt.monotonic_ns()
+    provide { std.tasks.PoolTasks } {
+        let before = chain_alone(2, 8000, 20_000)
+        for _ in 0..12u64 {
+            if std.rt.monotonic_ns() - start > 10_000_000_000 { break }
+            let took: u64 = scope {
+                let a: std.tasks.Task<u64, std.tasks.NoError> = fork { chain_run(8000, 20_000) }
+                let b: std.tasks.Task<u64, std.tasks.NoError> = fork { chain_run(8000, 20_000) }
+                std.num.max(a.join_ok(), b.join_ok())
+            }
+            let after = chain_alone(2, 8000, 20_000)
+            worst = std.num.max(worst, took / std.num.max(before, after))
+            before = after
+        }
+    }
+    std.num.min(worst, 100).to_i32()
+}
+
+@timeout(ms: 60000)
+test "in a pool narrower than its host, jobs that compute do not stand still for the light ones between them" {
+    let cpus = std.rt.cpu_count()
+    if cpus < 12 { return }
+    assert fresh_pool_child(cpus, 8, || -> i32 { chain_worst() })? < 8i32
+}
+
+test "a job may spin for its peer while nothing else waits for a thread" {
+    provide { std.tasks.PoolTasks } {
+        assert !stack_alone()
+        if std.tasks.Tasks.width() < 3 { return }
+        let on = std.sync.Atomic.new<u32>(0)
+        let (moves, alone): (bool, bool) = scope {
+            let t: std.tasks.Task<(bool, bool), std.tasks.NoError> = fork {
+                on.store(1, .Release)
+                let alone = false
+                for _ in 0..1_000_000u64 { if stack_alone() { alone = true; break } }
+                (stack_can_wait(), alone)
+            }
+            while on.load(.Acquire) == 0 {}
+            t.join_ok()
+        }
+        assert alone || !moves
+    }
+}
+
+test "timers fire in the order of their deadlines, and a removed one never fires" {
+    let page = pool_at(0)
+    let old = pool_ld(page + POOL_LOT_OFF)
+    if old == 0 && stack_lot_open(page) == 0 { return () }
+    let lot = stack_lot(page)
+    let me: u64 = POOL_SLOTS - 1
+    let ls = lot_slot(lot, me)
+    let recs = rt_alloc(100 * STACK_RECORD_BYTES)
+    defer rt_free(recs)
+    let seed: u64 = 7
+    for i in 0..100u64 {
+        let rec = recs + i * STACK_RECORD_BYTES
+        seed = (seed * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+        rt_store_u64(rec, SR_DEADLINE, seed % 1000 + 1)
+        assert stack_timer_add(lot, me, rec, seed % 1000 + 1)
+    }
+    for i in 0..100u64 { if i % 3 == 0 { stack_timer_cancel(lot, recs + i * STACK_RECORD_BYTES) } }
+    let last: u64 = 0
+    let left: u64 = 0
+    while rt_load_u64(ls, LS_HEAP_LEN) != 0 {
+        let heap = rt_load_u64(ls, LS_HEAP)
+        let deadline = rt_load_u64(heap, 0)
+        let rec = rt_load_u64(heap, 8)
+        assert deadline >= last && deadline == rt_load_u64(rec, SR_DEADLINE) && pool_ld(ls + LS_SOONEST) == deadline
+        assert ((rec - recs) / STACK_RECORD_BYTES) % 3 != 0
+        last = deadline
+        left = left + 1
+        stack_timer_remove_at(ls, 0)
+    }
+    assert left == 66 && pool_ld(ls + LS_SOONEST) == 0
+}
+
+namespace std;

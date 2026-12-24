@@ -441,6 +441,44 @@ test "the pool lends one token more than it has stalled holders, and only for on
     }
 }
 
+test "a pool that started before it knew the host's limits narrows to them once, and holds threads back until then" {
+    let page = lent_page(16, 1)
+    defer rt_free(page)
+    let before = pool_spawn_room_on(page, 16, POOL_UNASKED_THREADS + 1, 16)
+    pool_st(page + POOL_LIMITS_DUE_OFF, 1)
+    pool_st(page + POOL_BASE_CAP_OFF, 64)
+    pool_st(page + POOL_WIDTH_OFF, 64)
+    pool_st(page + POOL_BASE_TARGET_OFF, 64)
+    pool_st(page + BLK_BUDGET_OFF, 200)
+    let held = pool_spawn_room_on(page, 16, POOL_UNASKED_THREADS + 1, 16)
+    let few = pool_spawn_room_on(page, 16, POOL_UNASKED_THREADS, 16)
+
+    pool_limits_apply(page, 16, 0, 3, 100, 40)
+    let words = (pool_ld(page + BLK_BUDGET_OFF), pool_ld(page + POOL_WIDTH_OFF), pool_ld(page + POOL_BASE_TARGET_OFF), pool_ld(page + POOL_TARGET_OFF))
+    // A second reader comes too late.
+    pool_limits_apply(page, 16, 0, 1, 10, 4)
+
+    assert before != 0 && held == 0 && few != 0
+    assert words == (100, 40, 40, 3) && pool_ld(page + POOL_LIMITS_DUE_OFF) == 0
+    assert pool_ld(page + POOL_WIDTH_OFF) == 40 && pool_ld(page + POOL_TARGET_OFF) == 3
+}
+
+test "rings come out of one mapping after another, each with room of its own" {
+    if std.os.target_os() > 1u8 || std.perf.steps() != 0 { return }
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    let rings: Vec<u64> = Vec.with_capacity(2 * RINGS_MAPPED + 1)
+
+    for _ in 0..2 * RINGS_MAPPED + 1 { rings.push(pool_ring_next(page)) }
+
+    for i in 0..rings.len() {
+        assert rings[i] != 0
+        for j in 0..i { assert rings[i] >= rings[j] + RING_BLOCK_BYTES || rings[j] >= rings[i] + RING_BLOCK_BYTES }
+        rt_store_u64(rings[i], RING_BLOCK_BYTES - 8, i)
+    }
+    for i in 0..rings.len() { assert rt_load_u64(rings[i], 0) == 0 && rt_load_u64(rings[i], RING_BLOCK_BYTES - 8) == i }
+}
+
 /// A page of `target` tokens where the first `held` slots hold one, and the caller frees it.
 priv fn lent_page(target: u64, held: u64) -> u64 {
     let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
@@ -554,6 +592,55 @@ test "a pool narrower than its CPUs has no hogs, so it never runs more threads t
     pool_st(page + POOL_CPUS_OFF, 0)
     pool_hog_scan(page, 5 * q, mut lanes, true)
     assert pool_p_limit_on(page) == 4
+}
+
+/// How many slots of a page made by [[lent_page]] with a lot are to stand still.
+priv fn lent_still(lot: u64, slots: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..slots { if std.rt.atomic_load_at<u32>(lot_slot(lot, i) + LS_STOPPED, .Acquire) != 0 { n = n + 1 } }
+    n
+}
+
+test "hogs stand still in turn, and an idle worker sends one of them on" {
+    let page = lent_page(8, 8)
+    defer rt_free(page)
+    pool_st(page + POOL_SPAWNED_OFF, 8)
+    let lot = r5_zero_buf(LOT_SLOTS + 8 * LOT_SLOT_STRIDE)
+    defer rt_free(lot)
+    pool_st(page + POOL_LOT_OFF, lot)
+    // Slot 0 is the caller's, whose thread is not the pool's to stop.
+    for i in 0..8u64 { pool_st(pool_slot_stats_addr(page, i) + ST_HOG_ON, 1) }
+
+    turns_stop(page, lot, 2, TURN_SWAP_NS)
+    assert lent_still(lot, 8) == 2 && turns_any(page)
+    let first = pool_ld(lot + LOT_TURN_SLOT)
+    turns_stop(page, lot, 2, TURN_SWAP_NS + 1)
+    assert pool_ld(lot + LOT_TURN_SLOT) == first
+    turns_stop(page, lot, 2, 2 * TURN_SWAP_NS)
+    assert lent_still(lot, 8) == 2 && pool_ld(lot + LOT_TURN_SLOT) != first
+
+    turn_give_back(page)
+    assert lent_still(lot, 8) == 1
+    turn_give_back(page)
+    turn_give_back(page)
+    assert lent_still(lot, 8) == 0
+
+    turns_stop(page, lot, 20, 3 * TURN_SWAP_NS)
+    assert lent_still(lot, 8) == 7
+    turns_stop(page, lot, 0, 4 * TURN_SWAP_NS)
+    assert lent_still(lot, 8) == 0 && !turns_any(page)
+}
+
+test "the jobs that wait on a page count from every public queue, up to what is asked" {
+    let page = lent_page(8, 8)
+    defer rt_free(page)
+    assert pool_waiting_on(page, 4) == 0
+    let (one, two) = (page_deque_at(page, 1), page_deque_at(page, 6))
+    pool_st(one + DQ_TOP, 5)
+    pool_st(one + DQ_BOTTOM, 7)
+    pool_st(two + DQ_TOP, 9)
+    pool_st(two + DQ_BOTTOM, 10)
+    assert pool_waiting_on(page, 8) == 3 && pool_waiting_on(page, 2) == 2 && pool_waiting_on(page, 0) == 0
 }
 
 /// The turn the calling thread asked for, `0` for the usual one, where the host tells.

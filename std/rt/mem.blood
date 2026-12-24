@@ -439,9 +439,20 @@ pub const TLS_PREEMPT_PTR: u64 = 344u64;
 /// The C frames under the running Blood code on this thread (word 44), counted by `@c_fn` entries and C
 /// callbacks where jobs may change threads.
 pub const TLS_C_FRAMES: u64 = 352u64;
+/// The record of the stack this thread runs on (word 45, [[std.rt.stack_park]]), or `0` on a stack that
+/// never leaves its thread.
+pub const TLS_STACK: u64 = 360u64;
+/// The record of the thread's own stack (word 46), on a pool worker.
+pub const TLS_STACK_BASE: u64 = 368u64;
+/// The stack this thread just switched away from, until the one it runs now settles it (word 47).
+pub const TLS_STACK_LEFT: u64 = 376u64;
+/// The deque whose private end this thread forks into and joins from (word 48, [[std.rt.lane_fork]]), or `0`.
+pub const TLS_LANE: u64 = 384u64;
 /// The task boxes this thread keeps for its next forks (word 49, [[std.rt.task_box_free]]): each one's first word
 /// names the next, its second counts the list from there.
 pub const TLS_TASK_BOX: u64 = 392u64;
+/// How many messages jobs on this thread sent and received so far (word 50, [[std.rt.stack_note_message]]).
+pub const TLS_MESSAGES: u64 = 400u64;
 /// The size of those boxes: a task's outcome of up to 16 bytes, past the box's two words.
 pub const TASK_BOX_KEPT_BYTES: u64 = 32u64;
 /// Set in a task's box by a joiner that runs the job itself: the job marks it done with a plain store.
@@ -518,11 +529,13 @@ pub fn tls_set_box16_head_attach(val: u64) {
 /// VM fibers have typed TLS blocks, not native byte-addressable memory. Relaxed
 /// atomics read and write the identical word representation on both engines.
 @inline(always)
+@overflow(wrap)
 pub fn task_tls_read(off: u64) -> u64 {
     atomic_load_at<u64>(rt_tls_addr<RtTls>() + off, std.sync.Ordering.Relaxed)
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn task_tls_write(off: u64, value: u64) {
     let base: u64 = rt_tls_addr<RtTls>();
     let next: u64 = if off == TLS_FLAGS {

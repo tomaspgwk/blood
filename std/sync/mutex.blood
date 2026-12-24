@@ -164,9 +164,8 @@ pub fn Mutex.is_poisoned<T: ?Discard + std.Portable>(m: Mutex<T>) -> bool {
 /// Non-zero unique per-OS-thread ID from `current_tid` (the VM answers the running fiber's id).
 @inline priv fn mutex_os_tid() -> u64 = @intrinsic("current_tid");
 
-/// Owner ID for suspendable locks; returns [[mutex_os_tid]] today and will return the tagged
-/// continuation `TLS_TASK_ID` once cooperative parking is wired.
-@inline priv fn mutex_self_tid() -> u64 { mutex_os_tid() }
+/// Owner ID for suspendable locks: a pool job that waits may go on with the lock on another thread.
+@inline priv fn mutex_self_tid() -> u64 { std.rt.stack_or_thread_id() }
 
 @inline
 priv fn mutex_same_thread(owner: u64, self_tid: u64) -> bool {

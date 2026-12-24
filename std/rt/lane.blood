@@ -1,0 +1,397 @@
+/// The private end of a worker's deque, for code that forks and joins over and over.
+///
+/// While a lane is open, a fork puts its job past the deque's bottom, where no thief looks, and the join takes
+/// it back from there: no fence, no stamp, no shared write. Thieves live on the public part. Whenever that runs
+/// out while somebody looks for work, the owner publishes the oldest half of what it kept
+/// ([[lane_feed]]). An owner that computes and neither forks nor joins is asked by a signal ([[lane_ask]]), whose
+/// handler publishes everything, so a kept job waits microseconds for a free CPU.
+///
+/// A lane opens when a join finds its job still there ([[lane_open]]) and closes before anything but a fork or
+/// such a join touches the deque ([[lane_shut]]), so all other code finds every job between `top` and `bottom`.
+namespace std.rt;
+
+/// One past the last job of the open lane, `0` with none open. Only the owner writes it.
+priv const DQ_LANE: u64 = 208
+/// The [[JOB_PAY]] word of the lane's jobs, less their packet's size, and the owner's stats line.
+priv const DQ_LANE_PAY: u64 = 216
+priv const DQ_LANE_STATS: u64 = 224
+/// `1` while slot 0 counts as running a job only because its lane is open, and `1` in slot 0's lane.
+priv const DQ_LANE_HOST: u64 = 184
+priv const DQ_LANE_SLOT0: u64 = 192
+/// How many times in a row the slot's jobs switched to each other without its worker's loop ([[stack_next]]).
+priv const DQ_STREAK: u64 = 200
+/// How often the slot's worker looked past its own newest job ([[pool_top_poll_on]]).
+priv const DQ_POLLS: u64 = 232
+/// The slot whose jobs its worker looks at next for one that nobody serves ([[pool_left_on]]).
+priv const DQ_LEFT: u64 = 240
+/// `1` from the signal that asks for the lane's jobs until they are public. On the thieves' line.
+priv const DQ_LANE_ASKED: u64 = 168
+/// The code of jobs that a thief of this deque was done with sooner than it could take the next ([[pool_paced_on]]).
+priv const DQ_SHORT: u64 = 176
+/// The most jobs in a deque with an open lane. More means a producer, whose jobs all go to thieves.
+priv const LANE_ROOM: u64 = 512
+/// How many jobs behind one of [[DQ_SHORT]]'s code a lane keeps to itself.
+priv const LANE_SHORT: u64 = 2
+
+/// Counts the job `code(env)` on `live` and keeps it in this thread's open lane. `false`, and nothing happened,
+/// where it cannot. `mine` when no other thread forks into the scope.
+@inline(always)
+@overflow(wrap)
+pub fn lane_fork(live: u64, code: u64, env: u64, pay: u64, mine: bool) -> bool {
+    let d: u64 = tls_get(TLS_LANE);
+    if d == 0 || pay > JOB_INLINE || (pay & 7) != 0 { return false }
+    let end: u64 = pool_ld(d + DQ_LANE);
+    let top: u64 = std.rt.atomic_load_at<u64>(d + DQ_TOP, std.sync.Ordering.Acquire);
+    if end - top >= LANE_ROOM { return false }
+    if mine && std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) == 0 {
+        std.rt.atomic_store_at<u64>(live, 1, std.sync.Ordering.Relaxed)
+    } else {
+        let _ = std.rt.atomic_fetch_add_at<u64>(live, 1, std.sync.Ordering.AcqRel);
+    }
+    let s: u64 = rt_load_u64(d, DQ_RING) + ((end & RING_MASK) << 6);
+    for i: u64 in 0..(pay >> 3) { pool_st(s + JOB_ENV + (i << 3), rt_load_u64(env, i << 3)) }
+    pool_st(s + JOB_CODE, code);
+    pool_st(s + JOB_LIVE, live);
+    pool_st(s + JOB_PAY, rt_load_u64(d, DQ_LANE_PAY) | pay);
+    std.rt.atomic_store_at<u64>(d + DQ_LANE, end + 1, std.sync.Ordering.Release);
+    if top >= pool_ld(d + DQ_BOTTOM) { lane_feed(d) }
+    true
+}
+
+/// Joins the boxed task `cell` of the scope counted at `live` by running its job here, when that is the newest
+/// one in the deque with this thread's open lane. `false`, and nothing happened, where it is not. No other job in
+/// the deque has the box, though an old slot, which nobody can take any more, may name it.
+@inline(always)
+@overflow(wrap)
+pub fn lane_join(live: u64, cell: u64) -> bool {
+    let base: u64 = rt_tls_addr<RtTls>();
+    let d: u64 = rt_load_u64(base, TLS_LANE);
+    if d == 0 { return false }
+    let end: u64 = pool_ld(d + DQ_LANE);
+    let at: u64 = end - 1;
+    let s: u64 = rt_load_u64(d, DQ_RING) + ((at & RING_MASK) << 6);
+    if pool_ld(s + JOB_ENV) != cell { return false }
+    if (rt_load_u64(base, TLS_MASK_DEPTH) | rt_load_u64(base, TLS_CONT_STATE)) != 0 { return false }
+    let code: u64 = pool_ld(s + JOB_CODE);
+    let env = JobEnv {
+        cell, w1: pool_ld(s + JOB_ENV + 8), w2: pool_ld(s + JOB_ENV + 16), w3: pool_ld(s + JOB_ENV + 24),
+        w4: pool_ld(s + JOB_ENV + 32),
+    };
+    // The signal handler publishes up to the end it reads, so what it read before this store shows in `bottom`.
+    std.rt.atomic_store_at<u64>(d + DQ_LANE, at, std.sync.Ordering.Release);
+    std.sync.fence(std.sync.Ordering.AcqRel);
+    let bottom: u64 = pool_ld(d + DQ_BOTTOM);
+    if bottom < at {
+        if std.rt.atomic_load_at<u64>(d + DQ_TOP, std.sync.Ordering.Acquire) >= bottom { lane_feed(d) }
+    } else if bottom != at && !lane_take_public(d, at) {
+        std.rt.atomic_store_at<u64>(d + DQ_LANE, end, std.sync.Ordering.Release);
+        return false
+    }
+    let tag: u64 = rt_load_u64(base, TLS_POOL_ROOT_TAG);
+    let id: u64 = rt_load_u64(base, TLS_JOB_ID);
+    if tag == 0 { rt_store_u64(base, TLS_POOL_ROOT_TAG, JOB_ROOT_SLOT0_TAG.to_u64()) }
+    if id != 0 { rt_store_u64(base, TLS_JOB_ID, 0) }
+    let stats: u64 = rt_load_u64(d, DQ_LANE_STATS) + ST_COMPLETED;
+    pool_st(stats, pool_ld(stats) + 1);
+    // This call holds the task's only handle, so no cancel can mark the box beside the job.
+    pool_st(cell, TASK_BOX_ALONE);
+    provide { JobSys } { JobSys.run(code, job_env_addr(env)) };
+    // Another thread may run this now.
+    let now: u64 = rt_tls_addr<RtTls>();
+    rt_store_u64(now, TLS_JOB_ID, id);
+    if tag == 0 { rt_store_u64(now, TLS_POOL_ROOT_TAG, 0) }
+    if std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) == 1 {
+        std.rt.atomic_store_at<u64>(live, 0, std.sync.Ordering.Release)
+    } else {
+        pool_done_at_cell(rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0), live, cell)
+    }
+    let st: u64 = pool_ld(cell);
+    if (st & TASK_BOX_ALONE) != 0 { pool_st(cell, st ^ TASK_BOX_ALONE) }
+    true
+}
+
+/// Takes back the last public job, at index `at`, with no private one after it. Whether it did.
+@overflow(wrap)
+priv fn lane_take_public(d: u64, at: u64) -> bool {
+    let st_a: u64 = dq_stamp_addr(d, at);
+    let st: u64 = pool_ld(st_a);
+    if st == 0 || (st & (STAMP_CLAIMED | STAMP_WRITING)) != 0 { return false }
+    if (pool_ld(rt_load_u64(d, DQ_RING) + ((at & RING_MASK) << 6) + JOB_PAY) & JOB_PAY_MIGRATED_BIT) != 0 { return false }
+    pool_st(d + DQ_BOTTOM, at);
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    if pool_ld(d + DQ_TOP) >= at {
+        pool_st(d + DQ_BOTTOM, at + 1);
+        return false
+    }
+    // No thief reaches the index any more, and nobody but the joiner claims this job from the interior.
+    std.rt.atomic_store_at<u64>(st_a, 0, std.sync.Ordering.Release);
+    true
+}
+
+/// Whether the scope counted at `live` ends here with no job left and none that another thread ever saw, and this
+/// thread needs no look at the pool for it: its lane is open, and on slot 0 a job of an outer scope still waits.
+@inline(always)
+@overflow(wrap)
+pub fn lane_ends(live: u64) -> bool {
+    let d: u64 = tls_get(TLS_LANE);
+    d != 0 && std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) == 0
+        && (rt_load_u64(d, DQ_LANE_SLOT0) == 0 || pool_ld(d + DQ_LANE) > pool_ld(d + DQ_TOP))
+}
+
+/// Opens a lane on slot `me` for the calling thread, which owns it and just took back its newest job there. `host`
+/// when slot 0 counts as running a job on behalf of the lane. Whether it did.
+@overflow(wrap)
+priv fn lane_open(page: u64, me: u64, tag: u32, host: bool) -> bool {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0 || me >= POOL_MAX_SLOTS { return false }
+    let lot: u64 = stack_lot(page);
+    if lot == 0 || pool_ld(lot + LOT_TURN_STATE) != TURN_YES || tls_get(TLS_LANE) != 0 { return false }
+    if !pool_slot_holds_p(page, me) || tls_get(std.sync.TLS_EXPORT_DEPTH) != 0 || rt_prof_active() { return false }
+    let d: u64 = page_deque_at(page, me);
+    if rt_load_u64(d, DQ_STAMPS) == 0 || (pool_ld(d + DQ_BLK_GEN) & 1) != 0 { return false }
+    if me == 0 && (pool_ld(page + POOL_SPAWNED_OFF) < 2 || pool_any_dead_on(page)) { return false }
+    rt_store_u64(d, DQ_LANE_PAY, job_pack_pay(0, tag));
+    rt_store_u64(d, DQ_LANE_STATS, pool_slot_stats_addr(page, me));
+    rt_store_u64(d, DQ_LANE_HOST, if host { 1 } else { 0 });
+    rt_store_u64(d, DQ_LANE_SLOT0, if me == 0 { 1 } else { 0 });
+    std.rt.atomic_store_at<u64>(d + DQ_LANE, pool_ld(d + DQ_BOTTOM), std.sync.Ordering.Release);
+    std.sync.fence(std.sync.Ordering.AcqRel);
+    tls_set(TLS_LANE, d);
+    true
+}
+
+/// Closes this thread's lane, if it has one open. Whatever reads or moves the deque's bottom comes after it.
+@inline
+@overflow(wrap)
+priv fn lane_shut() { if tls_get(TLS_LANE) != 0 { lane_close() } }
+
+@cold
+@overflow(wrap)
+priv fn lane_close() {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    let d: u64 = tls_get(TLS_LANE);
+    tls_set(TLS_LANE, 0);
+    std.sync.fence(std.sync.Ordering.AcqRel);
+    let any: bool = lane_publish(d, pool_ld(d + DQ_LANE));
+    pool_st(d + DQ_LANE, 0);
+    lane_asked_done(d);
+    if rt_load_u64(d, DQ_LANE_HOST) != 0 {
+        rt_store_u64(d, DQ_LANE_HOST, 0);
+        let _ = std.rt.atomic_fetch_add_at<u64>(page + POOL_SLOT0_ACTIVE_OFF, LIVE_DONE, std.sync.Ordering.SeqCst);
+    }
+    if any { lane_call(page, d) }
+}
+
+/// [[lane_shut]] for a wait. The lane's tag, for [[lane_open_again]], or `0`.
+@inline
+@overflow(wrap)
+priv fn lane_shut_for_now() -> u32 {
+    let d: u64 = tls_get(TLS_LANE);
+    if d == 0 { return 0 }
+    let tag: u32 = if rt_load_u64(d, DQ_LANE_HOST) == 0 { job_pay_tag(rt_load_u64(d, DQ_LANE_PAY)) } else { 0 };
+    lane_close();
+    tag
+}
+
+/// Opens a lane for the job that had one before it waited, so that its next forks are private again.
+@overflow(wrap)
+priv fn lane_open_again(tag: u32) {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    let me: u64 = stack_slot_after(pool_slot_peek(page));
+    if me != 0 && (me >= POOL_MAX_SLOTS || pool_ld(page_deque_at(page, me) + DQ_BUSY) != DQ_RUNNING) { return () }
+    let _ = lane_open(page, me, tag, false);
+}
+
+/// Makes the oldest half of the lane's jobs public if anybody looks for one, now that no other is.
+@cold
+@overflow(wrap)
+priv fn lane_feed(d: u64) {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    if lane_short(d) { lane_watch(page); return () }
+    if !pool_need_wake_after_seqcst(page) && pool_ld(page + POOL_SEARCHING_OFF) == 0 { return () }
+    tls_set(TLS_LANE, 0);
+    std.sync.fence(std.sync.Ordering.AcqRel);
+    let end: u64 = pool_ld(d + DQ_LANE);
+    let any: bool = lane_publish(d, end - ((end - pool_ld(d + DQ_BOTTOM)) >> 1));
+    lane_asked_done(d);
+    std.sync.fence(std.sync.Ordering.AcqRel);
+    tls_set(TLS_LANE, d);
+    if any { lane_call(page, d) }
+}
+
+/// Wakes a worker for jobs just published on `d`, where one may be needed.
+@overflow(wrap)
+priv fn lane_call(page: u64, d: u64) {
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    if pool_need_wake_after_seqcst(page) { pool_wake_or_spawn_on(page, job_pay_tag(rt_load_u64(d, DQ_LANE_PAY)), true) }
+}
+
+/// Makes the lane's jobs below index `end` public. Only the owner's thread calls it, or a signal on it while
+/// [[TLS_LANE]] names the lane. Whether there was one.
+@inline
+@overflow(wrap)
+priv fn lane_publish(d: u64, end: u64) -> bool {
+    let b: u64 = pool_ld(d + DQ_BOTTOM);
+    if end <= b { return false }
+    let ring: u64 = rt_load_u64(d, DQ_RING);
+    for i: u64 in b..end {
+        let live: u64 = pool_ld(ring + ((i & RING_MASK) << 6) + JOB_LIVE);
+        if live != 0 { let _ = std.rt.atomic_fetch_or_at<u64>(live, LIVE_SEEN_BIT, std.sync.Ordering.Relaxed); }
+        std.rt.atomic_store_at<u64>(dq_stamp_addr(d, i), dq_next_push_seq(d), std.sync.Ordering.Release)
+    }
+    std.rt.atomic_store_at<u64>(d + DQ_BOTTOM, end, std.sync.Ordering.Release);
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn lane_asked_done(d: u64) {
+    if pool_ld(d + DQ_LANE_ASKED) != 0 { std.rt.atomic_store_at<u64>(d + DQ_LANE_ASKED, 0, std.sync.Ordering.Release) }
+}
+
+/// Whether deque `d` holds jobs that no thief can see.
+@inline
+@overflow(wrap)
+priv fn lane_holds(d: u64) -> bool {
+    pool_ld(d + DQ_LANE) > std.rt.atomic_load_at<u64>(d + DQ_BOTTOM, std.sync.Ordering.Acquire)
+}
+
+/// Whether the newest job in the lane of `d` is a stack its owner means to switch to at any moment
+/// ([[stack_keep]]): thieves leave such a lane alone, and only the rescue thread sees to it that it is so.
+@inline
+@overflow(wrap)
+priv fn lane_quiet(d: u64) -> bool {
+    lane_holds(d) && pool_ld(rt_load_u64(d, DQ_RING) + (((pool_ld(d + DQ_LANE) - 1) & RING_MASK) << 6) + JOB_CODE) == STACK_JOB
+}
+
+/// Whether `d` holds few jobs that no thief can see, the oldest of a code whose jobs are done sooner than moved.
+/// Their owner joins them itself; if it does not, the rescue thread's next look finds out.
+@inline
+@overflow(wrap)
+priv fn lane_short(d: u64) -> bool {
+    let code: u64 = pool_ld(d + DQ_SHORT);
+    if code == 0 { return false }
+    let b: u64 = pool_ld(d + DQ_BOTTOM);
+    let end: u64 = pool_ld(d + DQ_LANE);
+    end > b && end - b <= LANE_SHORT && pool_ld(rt_load_u64(d, DQ_RING) + ((b & RING_MASK) << 6) + JOB_CODE) == code
+}
+
+/// Whether deque `d` holds jobs no thief can see and one might like to.
+@inline
+@overflow(wrap)
+priv fn lane_hides(d: u64) -> bool { lane_holds(d) && !lane_quiet(d) && !lane_short(d) }
+
+/// Whether any deque on `page` holds jobs that thieves leave alone.
+@overflow(wrap)
+priv fn lane_any_kept(page: u64) -> bool {
+    for s: u64 in 0..std.num.min(pool_active_slots(page), POOL_MAX_SLOTS) {
+        let d: u64 = page_deque_at(page, s);
+        if lane_quiet(d) || lane_short(d) { break true }
+    } else { false }
+}
+
+/// Has the rescue thread look at the lanes now and then, for one that keeps jobs from thieves.
+@inline
+@overflow(wrap)
+priv fn lane_watch(page: u64) {
+    if std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, std.sync.Ordering.SeqCst) >= CLOTMON_STATE_DISARMED {
+        pool_rescue_wake_from_peer(page)
+    }
+}
+
+/// Notes that a thief of `d` was done with a job of `code` sooner than it could take the next.
+@inline
+@overflow(wrap)
+priv fn lane_note_short(d: u64, code: u64) {
+    if code != STACK_JOB && pool_ld(d + DQ_SHORT) != code { pool_st(d + DQ_SHORT, code) }
+}
+
+/// Puts ready stack `rec` past the end of lane `d`, the calling thread's. `false` when it has no room.
+@overflow(wrap)
+priv fn lane_leave_stack(d: u64, rec: u64) -> bool {
+    let end: u64 = pool_ld(d + DQ_LANE);
+    if end - std.rt.atomic_load_at<u64>(d + DQ_TOP, std.sync.Ordering.Acquire) >= LANE_ROOM { return false }
+    let s: u64 = rt_load_u64(d, DQ_RING) + ((end & RING_MASK) << 6);
+    pool_st(s + JOB_ENV, rec);
+    pool_st(s + JOB_CODE, STACK_JOB);
+    pool_st(s + JOB_LIVE, 0);
+    pool_st(s + JOB_PAY, job_pack_pay(8, 0));
+    std.rt.atomic_store_at<u64>(d + DQ_LANE, end + 1, std.sync.Ordering.Release);
+    true
+}
+
+/// Takes the newest job of lane `d` back when it is a stack: its record, else `0`.
+@overflow(wrap)
+priv fn lane_take_stack(d: u64) -> u64 {
+    if !lane_quiet(d) { return 0 }
+    let at: u64 = pool_ld(d + DQ_LANE) - 1;
+    let rec: u64 = pool_ld(rt_load_u64(d, DQ_RING) + ((at & RING_MASK) << 6) + JOB_ENV);
+    std.rt.atomic_store_at<u64>(d + DQ_LANE, at, std.sync.Ordering.Release);
+    // As in [[lane_join]], for a handler that published it meanwhile.
+    std.sync.fence(std.sync.Ordering.AcqRel);
+    if pool_ld(d + DQ_BOTTOM) <= at { return rec }
+    std.rt.atomic_store_at<u64>(d + DQ_LANE, at + 1, std.sync.Ordering.Release);
+    0
+}
+
+/// [[lane_take_stack]] for the oldest job of the lane, where all of them are stacks; the newest takes its place.
+@overflow(wrap)
+priv fn lane_take_oldest(d: u64) -> u64 {
+    let ring: u64 = rt_load_u64(d, DQ_RING);
+    // No handler may publish the two slots meanwhile.
+    tls_set(TLS_LANE, 0);
+    std.sync.fence(std.sync.Ordering.AcqRel);
+    let bottom: u64 = pool_ld(d + DQ_BOTTOM);
+    let end: u64 = pool_ld(d + DQ_LANE);
+    let old: u64 = ring + ((bottom & RING_MASK) << 6);
+    let new: u64 = ring + (((end - 1) & RING_MASK) << 6);
+    let swaps: bool = end > bottom + 1 && pool_ld(old + JOB_CODE) == STACK_JOB && pool_ld(new + JOB_CODE) == STACK_JOB;
+    let rec: u64 = if swaps { pool_ld(old + JOB_ENV) } else { 0 };
+    if swaps {
+        pool_st(old + JOB_ENV, pool_ld(new + JOB_ENV));
+        std.rt.atomic_store_at<u64>(d + DQ_LANE, end - 1, std.sync.Ordering.Release)
+    }
+    std.sync.fence(std.sync.Ordering.AcqRel);
+    tls_set(TLS_LANE, d);
+    if pool_ld(d + DQ_LANE_ASKED) != 0 { lane_shut() }
+    if swaps { rec } else if tls_get(TLS_LANE) != 0 { lane_take_stack(d) } else { 0 }
+}
+
+/// Gives this thread's lane, if one is open, the root tag of the job that goes on here now.
+@inline
+@overflow(wrap)
+priv fn lane_retag(page: u64) {
+    let d: u64 = tls_get(TLS_LANE);
+    if d != 0 { rt_store_u64(d, DQ_LANE_PAY, job_pack_pay(0, current_root_tag(page))) }
+}
+
+/// [[lane_ask_slot]] for a slot whose owner did not end a job since the last look: what it keeps is not short.
+@overflow(wrap)
+priv fn lane_ask_still(page: u64, s: u64) {
+    let d: u64 = page_deque_at(page, s);
+    if !lane_holds(d) { return () }
+    if pool_ld(d + DQ_SHORT) != 0 { pool_st(d + DQ_SHORT, 0) }
+    lane_ask_slot(page, s)
+}
+
+/// Has the owner of slot `s` publish the jobs it keeps, if thieves see none there and nobody asked yet.
+@overflow(wrap)
+priv fn lane_ask_slot(page: u64, s: u64) {
+    let d: u64 = page_deque_at(page, s);
+    if !lane_holds(d) || pool_ld(d + DQ_TOP) < pool_ld(d + DQ_BOTTOM) || pool_ld(d + DQ_LANE_ASKED) != 0 { return () }
+    let st: u64 = pool_slot_stats_addr(page, s);
+    if st == 0 || !std.rt.atomic_cas_at<u64>(d + DQ_LANE_ASKED, 0, 1, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed).1 { return () }
+    turn_signal(pool_ld(st + ST_CPU_CLOCK))
+}
+
+/// [[lane_ask_slot]] for every slot, by a worker that found nothing to do.
+@overflow(wrap)
+priv fn lane_ask(page: u64) {
+    if std.os.target_os() != 0u8 { return () }
+    let lot: u64 = stack_lot(page);
+    if lot == 0 || pool_ld(lot + LOT_TURN_STATE) != TURN_YES { return () }
+    for s: u64 in 0..std.num.min(pool_active_slots(page), POOL_MAX_SLOTS) {
+        if lane_hides(page_deque_at(page, s)) { lane_ask_slot(page, s) }
+    }
+}
+
+namespace std;

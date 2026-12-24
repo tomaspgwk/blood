@@ -1,0 +1,157 @@
+/// Turns for a pool that may use fewer CPUs than the host has.
+///
+/// Where a pool is as wide as the host, a thread more than the CPUs costs nothing: the host shares them out. A
+/// narrower pool that runs one more thread for a waiting job would use a CPU it was told to leave alone. So for
+/// each job it runs beside its hogs, one hog stands still: a signal stops its thread wherever it is, and it goes
+/// on when the pool says so, or after [[TURN_MAX_NS]] whatever happens. To the job that is one more time the host
+/// took its CPU away, so it is safe at any instruction, even under a lock.
+namespace std.rt;
+
+/// The signal, which like Go's stands for nothing else and is ignored unless someone asks for it. A program
+/// that handles it itself keeps it.
+priv const TURN_SIGNAL: i32 = 23
+priv const TURN_SA_FLAGS: i32 = 0x1800_0000
+/// The longest a hog stands still at a time.
+priv const TURN_MAX_NS: u64 = 10_000_000
+/// How long the same hogs stand still before others do.
+priv const TURN_SWAP_NS: u64 = 8_000_000
+
+/// Whether hogs can be stopped: `0` not asked yet, `1` yes, `2` no.
+priv const LOT_TURN_STATE: u64 = 264
+/// How many hogs stand still, the slot the last of them has, and when they were chosen.
+priv const LOT_STOPPED: u64 = 272
+priv const LOT_TURN_SLOT: u64 = 280
+priv const LOT_TURN_AT: u64 = 288
+/// `1` while the slot's thread is to stand still (a `u32`).
+priv const LS_STOPPED: u64 = 224
+
+priv const TURN_YES: u64 = 1
+priv const TURN_NO: u64 = 2
+
+@target(os: "linux")
+priv shareable extern service TurnSys {
+    fn futex(nr: i64, ...addr: u64, op: i64, val: i64, timeout: u64, addr2: u64, val3: i64) -> i64 = "syscall";
+    fn tgkill(nr: i64, ...pid: i64, tid: i64, signo: i64) -> i64 = "syscall";
+    fn getpid() -> i32 = "getpid";
+    fn errno() -> Option<std.ffi.Ptr<i32>> = "__errno_location";
+}
+
+@target(os: "linux")
+priv shareable extern service TurnEntrySys { @c_symbol("blood_rt_on_turn") fn on_turn() -> std.ffi.CFn<fn(i32)>; }
+
+/// The timeout of the handler's wait, in place so that the handler needs no stack address.
+@repr(C) @interior_mut priv struct TurnLimit { sec: u64 = 0, nsec: u64 = TURN_MAX_NS }
+priv fn turn_limit_addr(t: TurnLimit) -> u64 = @intrinsic("atomic_addr");
+
+/// Publishes the jobs in the lane of the thread it runs on, then stops that thread while the pool wants its slot
+/// to stand still. A signal calls it, so it takes no lock and no memory and leaves `errno` as it was.
+@target(os: "linux")
+@c_fn("blood_rt_on_turn")
+@overflow(wrap)
+pub fn turn_on_signal(_signo: i32) {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    let tls: u64 = rt_tls_addr<RtTls>();
+    let hint: u64 = rt_load_u64(tls, TLS_POOL_SLOT_HINT);
+    if page == 0 || hint == 0 { return }
+    let lane: u64 = rt_load_u64(tls, TLS_LANE);
+    if lane != 0 {
+        let _ = lane_publish(lane, pool_ld(lane + DQ_LANE));
+        lane_asked_done(lane)
+    }
+    let lot: u64 = std.rt.atomic_load_at<u64>(page + POOL_LOT_OFF, std.sync.Ordering.Acquire);
+    if lot <= LOT_REFUSED { return }
+    let a: u64 = lot + LOT_SLOTS + (hint - 1) * LOT_SLOT_STRIDE + LS_STOPPED;
+    if std.rt.atomic_load_at<u32>(a, std.sync.Ordering.Acquire) == 0 { return }
+    let e: u64 = match provide { TurnSys } { TurnSys.errno() } { Option.Some(p) => p.addr, Option.None => 0 };
+    let kept: i32 = if e == 0 { 0 } else { std.rt.atomic_load_at<i32>(e, std.sync.Ordering.Relaxed) };
+    let limit = TurnLimit {};
+    let _ = provide { TurnSys } { TurnSys.futex(202, a, 128, 1, turn_limit_addr(limit), 0, 0) };
+    if e != 0 { std.rt.atomic_store_at<i32>(e, kept, std.sync.Ordering.Relaxed) }
+}
+
+/// Whether the pool with `lot` may signal its threads. The thread that makes the lot asks, then only the rescue
+/// thread.
+@overflow(wrap)
+priv fn turns_ready(lot: u64) -> bool {
+    if std.os.target_os() != 0u8 || lot == 0 { return false }
+    let state: u64 = pool_ld(lot + LOT_TURN_STATE);
+    if state == TURN_NO { return false }
+    if false { turn_on_signal(0) }
+    let zero = std.os.LinuxSigaction { handler: 0, mask: [0; 16], flags: 0, pad: 0, restorer: 0 };
+    let now_set = zero;
+    let own: u64 = std.ffi.CFn.raw(provide { TurnEntrySys } { TurnEntrySys.on_turn() });
+    let ok: bool = linux_sigaction_errno(TURN_SIGNAL, .None, mut now_set) == 0 && (now_set.handler == own || {
+        let old = zero;
+        state != TURN_YES && now_set.handler == 0 && resolve_host_cpu_word() == 1u64
+            && linux_sigaction_errno(TURN_SIGNAL, .Some(std.os.LinuxSigaction { handler: own, mask: [0; 16], flags: TURN_SA_FLAGS, pad: 0, restorer: 0 }), mut old) == 0
+    });
+    pool_st(lot + LOT_TURN_STATE, if ok { TURN_YES } else { TURN_NO });
+    ok
+}
+
+/// Has `n` of the slots with a hog stand still, and lets every other go on. The same ones stay for
+/// [[TURN_SWAP_NS]], then the next ones take their place. Only the rescue thread calls it.
+@overflow(wrap)
+priv fn turns_stop(page: u64, lot: u64, n: u64, now: u64) {
+    if lot == 0 { return () }
+    let had: u64 = pool_ld(lot + LOT_STOPPED);
+    if had == 0 && n == 0 { return () }
+    let spawned: u64 = std.num.min(pool_ld(page + POOL_SPAWNED_OFF), POOL_MAX_SLOTS);
+    let swap: bool = had != n || sub_sat_u64(now, pool_ld(lot + LOT_TURN_AT)) >= TURN_SWAP_NS;
+    let last: u64 = pool_ld(lot + LOT_TURN_SLOT);
+    let left: u64 = n;
+    for i: u64 in 1..(spawned + 1) {
+        let s: u64 = (last + i) % spawned;
+        let a: u64 = lot_slot(lot, s) + LS_STOPPED;
+        let stopped: bool = std.rt.atomic_load_at<u32>(a, std.sync.Ordering.Relaxed) != 0;
+        let st: u64 = pool_slot_stats_addr(page, s);
+        let hog: bool = s != 0 && st != 0 && pool_ld(st + ST_HOG_ON) != 0;
+        let stop: bool = if swap { hog && left > 0 } else { hog && stopped };
+        if stop {
+            left = left - 1;
+            if swap { pool_st(lot + LOT_TURN_SLOT, s) }
+            if !stopped {
+                std.rt.atomic_store_at<u32>(a, 1, std.sync.Ordering.SeqCst);
+                turn_signal(pool_ld(st + ST_CPU_CLOCK))
+            }
+        } else if stopped {
+            std.rt.atomic_store_at<u32>(a, 0, std.sync.Ordering.SeqCst);
+            std.rt.wake_all_u32_raw(a)
+        }
+    }
+    if swap { pool_st(lot + LOT_TURN_AT, now) }
+    pool_st(lot + LOT_STOPPED, n)
+}
+
+/// Lets one hog that stands still go on, for a worker that ran out of jobs: nobody needs its CPU now.
+@overflow(wrap)
+priv fn turn_give_back(page: u64) {
+    if !turns_any(page) { return () }
+    let lot: u64 = stack_lot(page);
+    for s: u64 in 0..std.num.min(pool_ld(page + POOL_SPAWNED_OFF), POOL_MAX_SLOTS) {
+        let a: u64 = lot_slot(lot, s) + LS_STOPPED;
+        if std.rt.atomic_load_at<u32>(a, std.sync.Ordering.Relaxed) != 0
+            && std.rt.atomic_cas_at<u32>(a, 1, 0, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1
+        {
+            std.rt.wake_all_u32_raw(a);
+            break
+        }
+    }
+}
+
+/// Sends the turn signal to the thread whose CPU clock is `clock`.
+@overflow(wrap)
+priv fn turn_signal(clock: u64) {
+    if std.os.target_os() != 0u8 || clock == 0 { return () }
+    provide { TurnSys } { let _ = TurnSys.tgkill(234, TurnSys.getpid().to_i64(), linux_clock_tid(clock).to_i64(), TURN_SIGNAL.to_i64()); }
+}
+
+/// Whether some hog stands still, so the rescue thread may not sleep for long.
+@inline
+@overflow(wrap)
+priv fn turns_any(page: u64) -> bool {
+    let lot: u64 = stack_lot(page);
+    lot != 0 && pool_ld(lot + LOT_STOPPED) != 0
+}
+
+namespace std;

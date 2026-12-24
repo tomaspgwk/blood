@@ -18,18 +18,19 @@ test "nested par_map and par_for preserve a bound provider under saturation" {
     assert std.sync.Atomic.into_inner(move hits) == 83850
 }
 
-/// No worker can run a second outer row until every slot has entered. Each
-/// then needs a nested join on the same pool, including the caller's slot.
+/// No worker can run a second outer row until every slot has entered: a row computes until then, for one that
+/// waited could leave its worker. Each then needs a nested join on the same pool, including the caller's slot.
 test "nested par_map uses every configured worker and makes progress when saturated" {
     let arrived = std.sync.Atomic.new(0u64)
-    let gate = std.sync.WaitFlag.new()
-    defer gate.close()
+    let start = std.rt.monotonic_ns()
     provide { PoolTasks } {
         let width = Tasks.width()
         let rows: Vec<u64> = [i for i in 0u64..width]
         let runs = par_map(rows.view_of(), |i: u64| -> (u64, u64) {
-            if arrived.fetch_add(1, std.sync.Ordering.AcqRel) + 1 == width { gate.notify_all() }
-            if !gate.wait_timeout(5_000_000_000) { return (0, 0) }
+            let _ = arrived.fetch_add(1, std.sync.Ordering.AcqRel)
+            while arrived.load(std.sync.Ordering.Acquire) < width {
+                if std.rt.monotonic_ns() - start > 5_000_000_000 { return (0, 0) }
+            }
             let depth = std.rt.tls_get(std.sync.TLS_EXPORT_DEPTH)
             std.rt.tls_set(std.sync.TLS_EXPORT_DEPTH, depth + 1)
             defer std.rt.tls_set(std.sync.TLS_EXPORT_DEPTH, depth)

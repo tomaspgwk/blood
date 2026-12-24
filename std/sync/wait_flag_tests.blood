@@ -621,6 +621,8 @@ test "WaitFlag: notify_all wakes wait_cancel after wake counter wraps back to 0"
     let g = WaitFlag.new();
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let (armed, woke, took): (bool, bool, u64) = scope {
+            // Only in a scope that something could cancel does the wait arm `g`.
+            let _ = std.tasks.scope_token();
             let t = fork {
                 let armed: bool = wf_await_armed(g);
                 g.notify_all();

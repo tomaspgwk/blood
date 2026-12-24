@@ -2584,6 +2584,50 @@ priv fn box_flush_16(scrub: bool) {
     let table: u64 = tls_get(TLS_BUF_EXT)
     if table >= 8u64 { box_flush_stash_16(table, scrub) }
 }
+
+/// The most task boxes a thread keeps.
+priv const TASK_BOX_KEPT: u64 = 64u64;
+
+/// Frees a task's outcome box of `bytes` bytes, or keeps it for this thread's next fork: the compiler's `rt_alloc`
+/// of [[TASK_BOX_KEPT_BYTES]] looks at [[TLS_TASK_BOX]] before it asks the host.
+@inline(always)
+@overflow(wrap)
+pub fn task_box_free(addr: u64, bytes: u64) {
+    if bytes != TASK_BOX_KEPT_BYTES || std.os.target_os() != 0u8 || std.perf.steps() != 0u64 { return cell_free(addr) }
+    let head: u64 = tls_get(TLS_TASK_BOX);
+    if head == 0u64 { return task_box_keep_first(addr) }
+    let count: u64 = rt_load_u64(head, 8u64);
+    if count >= TASK_BOX_KEPT { return cell_free(addr) }
+    rt_store_u64(addr, 0u64, head);
+    rt_store_u64(addr, 8u64, count + 1u64);
+    tls_set(TLS_TASK_BOX, addr)
+}
+
+/// Keeps `addr` as a thread's only box where one is of use: beside an open lane ([[std.rt.lane_fork]]), so in a
+/// program whose compiled code takes them, and with no sanitizer that wants to hear of each free.
+@inline(never)
+@overflow(wrap)
+priv fn task_box_keep_first(addr: u64) {
+    if tls_get(TLS_LANE) == 0u64 || (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return cell_free(addr) }
+    rt_store_u64(addr, 0u64, 0u64);
+    rt_store_u64(addr, 8u64, 1u64);
+    tls_set(TLS_TASK_BOX, addr)
+}
+
+/// Gives the host back every box this thread keeps.
+@overflow(wrap)
+priv fn task_box_flush() {
+    if std.os.target_os() != 0u8 { return () }
+    let head: u64 = tls_get(TLS_TASK_BOX);
+    tls_set(TLS_TASK_BOX, 0u64);
+    loop (at: u64 = head) {
+        if at == 0u64 { break }
+        let next: u64 = rt_load_u64(at, 0u64);
+        cell_free(at);
+        continue(next)
+    }
+}
+
 /// Sentinel `buf<u8>` capacity carried by `CStrFrameGuard` so `@__blood_arena_restore` retires
 /// and `PROT_NONE`-protects an `Arena`-backed `std.ffi.CStr` slot immediately on scope exit.
 pub const FFI_CSTR_RETIRE_CAP: u64 = 0x7FFF_5354_5200_0000u64;
@@ -2670,6 +2714,7 @@ priv fn buf_cache_ext_unused(table: u64) -> bool {
 @overflow(trap)
 pub fn buf_flush() {
     if std.os.target_os() == 3u8 { return () }
+    task_box_flush();
     if std.os.target_os() < 2u8 {
         if rt_prof_active() { rt_prof_flush_thread(true) } else { let _ = rt_prof_try_late_init(true) }
     }

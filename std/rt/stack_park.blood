@@ -1,0 +1,1301 @@
+/// Jobs that wait without a thread.
+///
+/// A pool worker runs its loop on a stack of its own. When a job there has to wait, that stack, with the job
+/// and every frame under it, is set aside, and the thread goes on with another stack. Once the wait is over the
+/// stack is queued like any job ([[STACK_JOB]]), and whichever worker takes it goes on with it: a job may end on
+/// another thread than the one it started on.
+///
+/// This holds only for x86-64 Linux programs (`@__blood_stack_ready` answers `0` elsewhere) and only while
+/// nothing under the job belongs to the thread: no C frame, no runtime lock. In every other case
+/// the wait blocks the thread, as it does for a thread outside the pool.
+///
+/// Whoever sets a stack aside cannot also publish it, since a waker might start it before its registers are
+/// saved. It leaves the stack in [[TLS_STACK_LEFT]], and the stack that runs next publishes it ([[stack_settle]]).
+namespace std.rt;
+
+priv shareable extern service StackSys {
+    /// Saves the running stack at `save` and goes on with the one saved at `to`.
+    fn switch_stack(save: u64, to: u64) = "__blood_stack_switch";
+    fn ready() -> u64 = "__blood_stack_ready";
+}
+
+@target(os = "linux", os = "macos", os = "windows")
+priv shareable extern service StackEntrySys { @c_symbol("blood_rt_stack_entry") fn entry() -> std.ffi.CFn<u64>; }
+
+/// The job code of a stack ready to go on; its packet is the stack's record.
+priv const STACK_JOB: u64 = 1
+
+// A stack's record, at its high end. A thread's own stack has one in its [[ThreadStack]].
+priv const SR_SP: u64 = 0
+/// [[STACK_RUNS]], [[STACK_ARMS]], [[STACK_WAITS]] or [[STACK_TAKEN]].
+priv const SR_STATE: u64 = 8
+/// The next stack of the free list or bucket this one is in.
+priv const SR_NEXT: u64 = 16
+priv const SR_PREV: u64 = 24
+/// The word waited on (`0`: only the deadline ends the wait) and the value it had.
+priv const SR_ADDR: u64 = 32
+priv const SR_EXPECT: u64 = 40
+priv const SR_DEADLINE: u64 = 48
+/// The slot whose timer heap holds this stack, plus one, and its place there.
+priv const SR_HEAP_SLOT: u64 = 56
+priv const SR_HEAP_IX: u64 = 64
+/// The stack that goes on when this one waits or ends, or `0` where a fresh one must.
+priv const SR_HOME: u64 = 72
+priv const SR_SLOT: u64 = 80
+/// Whether the job on this stack ever waited off its thread: the frames under it are then no longer valid.
+priv const SR_MOVED: u64 = 88
+/// `1` once a waker meant this job itself, whatever its word says ([[stack_wake_told]]).
+priv const SR_TOLD: u64 = 96
+/// The slot's [[DQ_HELP]] and [[DQ_BUSY]] while this stack runs, kept while it does not.
+priv const SR_HELP: u64 = 104
+priv const SR_BUSY: u64 = 112
+priv const SR_SCOPE: u64 = 120
+/// Links the stacks one waker or timer took.
+priv const SR_CHAIN: u64 = 128
+/// The arena block that holds what the job allocated and still uses, its watermark and its drops, or `0`.
+priv const SR_ARENA: u64 = 136
+priv const SR_ARENA_WM: u64 = 144
+priv const SR_ARENA_DROPS: u64 = 152
+/// `1` when a fresh stack's worker loop takes over from one that already ran.
+priv const SR_AGAIN: u64 = 160
+/// Non-zero while the job here does little but talk to others: how many slow runs in a row it still takes to change
+/// that ([[stack_note_run]]). Then when its present run began (`0`: nobody looked), and how many it had.
+priv const SR_QUICK: u64 = 168
+priv const SR_SINCE: u64 = 176
+priv const SR_RUNS: u64 = 184
+/// The thread-local words that belong to the job ([[stack_words_save]]).
+priv const SR_WORDS: u64 = 192
+/// The job a fresh stack runs instead of a worker's loop ([[stack_guest]]): a copy of its slot (code `0`: none),
+/// the depth of its execution-table entry and its help depth.
+priv const SR_JOB: u64 = 384
+priv const SR_JOB_EXEC: u64 = 448
+priv const SR_JOB_HELP: u64 = 456
+/// Address of the `u32` that ends the present wait once it is not `0` ([[stack_park_cancel]]), or `0`.
+priv const SR_FIRED: u64 = 464
+/// The thread's [[TLS_MESSAGES]] when the present run began.
+priv const SR_MESSAGES: u64 = 472
+/// The job's `std.tasks.CancelWaitNode`, on the cancel hub of the scope it last waited in. A thread's own stack
+/// has none.
+priv const SR_CANCEL: u64 = 512
+priv const STACK_RECORD_BYTES: u64 = 576
+
+priv const STACK_RUNS: u32 = 0
+/// About to be listed under its word, or not.
+priv const STACK_ARMS: u32 = 1
+priv const STACK_WAITS: u32 = 2
+/// A waker or a timer owns it.
+priv const STACK_TAKEN: u32 = 3
+
+/// Room for the record of a thread's own stack ([[TLS_STACK_BASE]]).
+@align(64) @interior_mut priv struct ThreadStack { words: [u64; 64] = [0; 64] }
+priv fn thread_stack_addr(s: ThreadStack) -> u64 = @intrinsic("atomic_addr");
+
+// The lot: one mapping per process, never unmapped, holding the stacks nobody runs.
+priv const LOT_LOCK: u64 = 0
+priv const LOT_OWNER: u64 = 8
+priv const LOT_FREE: u64 = 16
+priv const LOT_FREE_COUNT: u64 = 24
+/// The next stack never used, and the end of the mapping it is in.
+priv const LOT_FRESH: u64 = 32
+priv const LOT_FRESH_END: u64 = 40
+/// How many stacks were ever made; spreads their first frames over the cache sets.
+priv const LOT_MADE: u64 = 48
+/// When the rescue thread looks at the timers next, `0` for not at all.
+priv const LOT_RESCUE_AT: u64 = 128
+/// How many slots the last [[pool_hog_scan]] found held by a hog.
+priv const LOT_HOGS: u64 = 256
+/// When a worker was last woken for a token beyond the target.
+priv const LOT_CALLED_AT: u64 = 320
+priv const LOT_BUCKETS: u64 = 4096
+priv const LOT_BUCKET_BITS: u64 = 10
+priv const LOT_SLOTS: u64 = 69_632
+priv const LOT_SLOT_STRIDE: u64 = 256
+
+/// Twice the number of stacks listed, plus one while a thread changes the list ([[bucket_lock]]).
+priv const BK_WORD: u64 = 0
+priv const BK_HEAD: u64 = 24
+priv const BK_TAIL: u64 = 32
+
+/// The earliest deadline in the slot's timer heap, `0` for none.
+priv const LS_SOONEST: u64 = 0
+priv const LS_LOCK: u64 = 8
+priv const LS_OWNER: u64 = 16
+priv const LS_HEAP: u64 = 24
+priv const LS_HEAP_LEN: u64 = 32
+/// Free stacks only the slot's owner touches.
+priv const LS_FREE: u64 = 128
+priv const LS_FREE_COUNT: u64 = 136
+/// Empty arena blocks only the slot's owner touches.
+priv const LS_ARENAS: u64 = 144
+priv const LS_ARENA_COUNT: u64 = 208
+priv const LS_ARENA_KEEP: u64 = 8
+/// How many new stacks the slot's last request made: each makes twice as many as the one before.
+priv const LS_GROWTH: u64 = 216
+
+priv const STACK_STRIDE: u64 = WORKER_STACK_BYTES
+priv const STACK_PAGE: u64 = 4096
+/// Stacks per mapping, and the room before the first: it puts a stack's guard page and the pages the stack
+/// below uses first under one page table.
+priv const STACKS_MAPPED: u64 = 32
+priv const STACK_LEAD: u64 = 1_048_576
+/// Free stacks a slot keeps and moves at a time, and how many the lot keeps with their memory.
+priv const STACK_KEEP: u64 = 64
+priv const STACK_BATCH: u64 = 16
+priv const LOT_KEEP: u64 = 1024
+/// Timers per slot, each a deadline and a record.
+priv const TIMER_SLOTS: u64 = 1_048_576
+priv const TIMER_BYTES: u64 = 16
+/// Timers one pass fires, so a worker gets to run some of what it woke.
+priv const TIMER_BATCH: u64 = 256
+/// How late a timer may be before the rescue thread fires it for a busy worker.
+priv const TIMER_SLACK_NS: u64 = 1_000_000
+
+/// `std.hot.TLS_HELD_HOT_LEASE`, which a program without `std.hot` does not have.
+priv const HOT_LEASE_OFF: u64 = 264
+priv const LINUX_MAP_NORESERVE: i32 = 0x4000
+priv const LINUX_MAP_STACK: i32 = 0x2_0000
+priv const LINUX_MADV_DONTNEED: i32 = 4
+priv const LINUX_MADV_NOHUGEPAGE: i32 = 15
+priv const LINUX_MADV_GUARD_INSTALL: i32 = 102
+
+priv const STACK_CALL_NS: u64 = 100_000
+/// A job is quick when its run took less than this per message it sent or received (at least two), and less than
+/// that in all. Its peers gain nothing from other threads: a message costs as much on its way there.
+priv const STACK_QUICK_NS: u64 = 200
+priv const STACK_QUICK_MOST_NS: u64 = 32_000
+/// How many slow looks in a row it takes for a quick job to count as one no more.
+priv const STACK_QUICK_LOOKS: u64 = 4
+/// Ready stacks a lane may keep to itself while others look for work.
+priv const STACK_GROUP: u64 = 2
+/// One in so many runs of a quick job has its time taken.
+priv const STACK_LOOK_EVERY: u64 = 32
+
+/// An untimed [[park_point]] off the thread. Answers `false`, and nothing happened, where the job has to keep its
+/// thread.
+@inline
+@overflow(wrap)
+pub fn stack_park(addr: u64, expect: u32) -> bool {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0 || tls_get(TLS_STACK) == 0 { return false }
+    stack_hook(POOL_HOOK_WAIT, addr, expect.to_u64(), 0) != 0
+}
+
+/// A [[park_point]] of `ns` nanoseconds off the thread. Answers how many of them the job has to wait on its
+/// thread, `0` once the word changed or the time is up. A wake that finds the word unchanged ends nothing, unless
+/// it is a [[stack_wake_told]].
+@inline
+@overflow(wrap)
+pub fn stack_park_for(addr: u64, expect: u32, ns: u64) -> u64 {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0 || tls_get(TLS_STACK) == 0 { return ns }
+    let deadline: u64 = add_sat_u64(std.rt.monotonic_ns(), ns);
+    loop (left: u64 = ns) {
+        if stack_hook(POOL_HOOK_WAIT, addr, expect.to_u64(), deadline) == 0 { break left }
+        if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect { break 0 }
+        let rec: u64 = tls_get(TLS_STACK);
+        if stack_fired(rec) || rt_load_u64(rec, SR_TOLD) != 0 { break 0 }
+        let now: u64 = std.rt.monotonic_ns();
+        if now >= deadline { break 0 }
+        continue(deadline - now)
+    }
+}
+
+/// The cancel node of the job that runs here, for [[stack_park_cancel]], or `0` where it cannot wait off its thread.
+@inline
+@overflow(wrap)
+pub fn stack_cancel_node() -> u64 { if stack_can_wait() { tls_get(TLS_STACK) + SR_CANCEL } else { 0 } }
+
+/// Like [[stack_park_for]] (`ns == std.u64.MAX`: no limit), for a job whose cancel node is linked on a hub: the wait
+/// also ends, with the word unchanged, once the `u32` at `fired` is not `0` ([[stack_cancel]]).
+@overflow(wrap)
+pub fn stack_park_cancel(addr: u64, expect: u32, ns: u64, fired: u64) -> u64 {
+    let rec: u64 = tls_get(TLS_STACK);
+    rt_store_u64(rec, SR_FIRED, fired);
+    let left: u64 = if ns == std.u64.MAX { if stack_park(addr, expect) { 0 } else { ns } } else { stack_park_for(addr, expect, ns) };
+    rt_store_u64(rec, SR_FIRED, 0);
+    left
+}
+
+/// Ends the cancelable wait of the job whose [[stack_cancel_node]] is `node`, if it is in one. Call it after the
+/// `u32` its waits look at is set.
+@inline
+@overflow(wrap)
+pub fn stack_cancel(node: u64) { let _ = stack_hook(POOL_HOOK_CANCEL, node - SR_CANCEL, 0, 0); }
+
+/// Sleeps `ns` nanoseconds off the thread. Answers `false`, and no time passed, where the job has to keep its
+/// thread.
+@inline
+@overflow(wrap)
+pub fn stack_sleep(ns: u64) -> bool {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0 || tls_get(TLS_STACK) == 0 { return false }
+    let deadline: u64 = add_sat_u64(std.rt.monotonic_ns(), ns);
+    stack_hook(POOL_HOOK_WAIT, 0, 0, deadline) != 0
+}
+
+/// Wakes up to `n` jobs that wait on `addr` off their threads, and returns how many. Call it after the word
+/// changed.
+@inline
+@overflow(wrap)
+pub fn stack_wake(addr: u64, n: u64) -> u64 {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0 { return 0 }
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    stack_wake_changed(addr, n)
+}
+
+/// [[stack_wake]] right after an atomic read-modify-write in `SeqCst` order of a word the waiters change before they
+/// wait, which needs no fence.
+@inline
+@overflow(wrap)
+pub fn stack_wake_changed(addr: u64, n: u64) -> u64 { stack_wake_as(addr, n, 0) }
+
+/// Ends the wait of the job that waits longest on `addr` off its thread, with the word as it is. Whether there was
+/// one. Needs an update as [[stack_wake_changed]] does, of a word the waiter changes before it waits.
+@inline
+@overflow(wrap)
+pub fn stack_wake_told(addr: u64) -> bool { stack_wake_as(addr, 1, 1) != 0 }
+
+@inline
+@overflow(wrap)
+priv fn stack_wake_as(addr: u64, n: u64, told: u64) -> u64 {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0 { return 0 }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    if page == 0 { return 0 }
+    let lot: u64 = stack_lot(page);
+    if lot == 0 || std.rt.atomic_load_at<u64>(lot_bucket(lot, addr) + BK_WORD, std.sync.Ordering.SeqCst) < 2 { return 0 }
+    stack_hook(POOL_HOOK_WAKE, addr, n, told)
+}
+
+/// Counts a message the running job sent or received.
+@inline(always)
+@overflow(wrap)
+pub fn stack_note_message() {
+    if std.os.target_os() == 0u8 && std.perf.steps() == 0 { tls_set(TLS_MESSAGES, tls_get(TLS_MESSAGES) + 1) }
+}
+
+/// Whether the job that runs here can wait off its thread, so that a spin buys nothing.
+@inline
+@overflow(wrap)
+pub fn stack_can_wait() -> bool { std.os.target_os() == 0u8 && std.perf.steps() == 0 && tls_get(TLS_STACK) != 0 }
+
+/// Whether the job that runs here, which could wait off its thread, would leave it as idle as another already is:
+/// nothing else is ready there, and the pool has tokens to spare.
+@inline
+@overflow(wrap)
+pub fn stack_alone() -> bool {
+    let rec: u64 = tls_get(TLS_STACK);
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    if rec == 0 || page == 0 { return false }
+    let me: u64 = rt_load_u64(rec, SR_SLOT);
+    if me >= POOL_MAX_SLOTS { return false }
+    let d: u64 = page_deque_at(page, me);
+    let top: u64 = pool_ld(d + DQ_TOP);
+    pool_ld(d + DQ_BOTTOM) <= top && pool_ld(d + DQ_LANE) <= top && pool_p_free(page) != 0 && !pool_inj_has_work_on(page)
+}
+
+/// Whether the job that runs here does little but talk to others, so that what it wakes goes on in its place
+/// ([[stack_keep]]).
+@inline
+@overflow(wrap)
+pub fn stack_is_quick() -> bool { stack_can_wait() && pool_ld(tls_get(TLS_STACK) + SR_QUICK) != 0 }
+
+/// What the running code is, to a lock or scope that asks whether it is its own owner: a stack that may change
+/// threads, else the thread.
+@inline
+@overflow(wrap)
+pub fn stack_or_thread_id() -> u64 {
+    let rec: u64 = tls_get(TLS_STACK);
+    if rec == 0 { pool_tid() } else { rec }
+}
+
+/// Calls the pool's hook, so that a program without tasks links none of this.
+@inline
+@overflow(wrap)
+priv fn stack_hook(op: u64, a: u64, b: u64, c: u64) -> u64 {
+    if std.os.target_os() != 0u8 { return 0 }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    let fp: u64 = if page == 0 { 0 } else { std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, std.sync.Ordering.Acquire) };
+    if fp == 0 { return 0 }
+    provide { PoolHookCall } { PoolHookCall.call(fp, op, page, a, b, c) }
+}
+
+/// Waits off this thread, on the pool's page `page`, until something wakes `addr` or the clock passes
+/// `deadline` (`0`: never); at once when `*addr != expect`. With `addr == 0` only the clock ends the wait.
+/// Answers `false`, and nothing happened, where the job has to keep its thread.
+@overflow(wrap)
+priv fn stack_wait_on(page: u64, addr: u64, expect: u32, deadline: u64) -> bool {
+    let rec: u64 = tls_get(TLS_STACK);
+    if rec == 0 || provide { StackSys } { StackSys.ready() } == 0 { return false }
+    let me: u64 = rt_load_u64(rec, SR_SLOT);
+    let lot: u64 = stack_lot(page);
+    if !stack_may_wait(page, lot, me) { lane_shut(); return false }
+    let ready: u64 = stack_next(page, me);
+    if ready == 0 { lane_shut() }
+    let home: u64 = rt_load_u64(rec, SR_HOME);
+    let next: u64 = if home != 0 { home } else { stack_take(lot, me) };
+    if next == 0 {
+        if ready != 0 { lane_shut(); stack_enqueue(page, me, ready) }
+        return false
+    }
+    stack_note_run(rec);
+    rt_store_u64(rec, SR_ADDR, addr);
+    rt_store_u64(rec, SR_EXPECT, expect.to_u64());
+    rt_store_u64(rec, SR_DEADLINE, deadline);
+    rt_store_u64(rec, SR_TOLD, 0);
+    rt_store_u64(rec, SR_HOME, 0);
+    stack_words_save(page, rec, me);
+    let st: u64 = pool_slot_stats_addr(page, me);
+    if st != 0 { pool_st(st + ST_TAKEN, pool_ld(st + ST_TAKEN) + 1) }
+    if ready != 0 {
+        if home == 0 { stack_make(next, me, true) }
+        stack_go_on(page, ready, next, me);
+        // What else waits in the lane must not wait for a job that may be long.
+        if pool_ld(ready + SR_QUICK) == 0 { lane_shut() } else { lane_retag(page) }
+        stack_mind_timers(page, me);
+        stack_leave(rec, ready, rec)
+    } else {
+        if home != 0 { stack_words_load(page, home, me) } else { stack_begin(page, next, me, true) }
+        stack_leave(rec, next, rec)
+    }
+    // Another thread may run this now.
+    stack_note_start(rec);
+    let at: u64 = std.rt.atomic_load_at<u64>(rec + SR_HEAP_SLOT, std.sync.Ordering.Acquire);
+    if at != 0 { stack_timer_cancel(lot, rec) }
+    true
+}
+
+/// Whether the job on slot `me` may wait off its thread at all.
+@inline
+@overflow(wrap)
+priv fn stack_may_wait(page: u64, lot: u64, me: u64) -> bool {
+    if (tls_get(TLS_FLAGS) & (TLS_FLAG_UNWIND_LOCKS_MASK | TLS_FLAG_PREEMPT_ACTIVE)) != 0 { return false }
+    if tls_get(TLS_DET_SCHED) != 0 || tls_get(HOT_LEASE_OFF) != 0 { return false }
+    if (pool_ld(page_deque_at(page, me) + DQ_BLK_GEN) & 1) != 0 { return false }
+    // Where hogs hold most tokens a ready stack would wait for one, while the host runs a thread that wakes at
+    // once. A few jobs may have such a thread.
+    let target: u64 = pool_target_on(page);
+    pool_ld(lot + LOT_HOGS) * 4 < target * 3 || pool_ld(page + POOL_SPAWNED_OFF) >= 2 * target
+}
+
+/// The stack the running job left for itself to switch to ([[stack_keep]]), or `0`. Every [[POOL_INJ_POLL_TICK]]
+/// switches in a row, and when a timer is due, the worker's loop gets a turn if anything waits for one.
+@overflow(wrap)
+priv fn stack_next(page: u64, me: u64) -> u64 {
+    let d: u64 = tls_get(TLS_LANE);
+    if d == 0 { return 0 }
+    let n: u64 = rt_load_u64(d, DQ_STREAK) + 1;
+    rt_store_u64(d, DQ_STREAK, n);
+    if (n & 7) == 0 { stack_next_after(page, me, d, n) } else { lane_take_stack(d) }
+}
+
+@overflow(wrap)
+priv fn stack_next_after(page: u64, me: u64, d: u64, n: u64) -> u64 {
+    let polls: bool = n >= POOL_INJ_POLL_TICK;
+    if polls { rt_store_u64(d, DQ_STREAK, 0) }
+    let soonest: u64 = stack_soonest(page, me);
+    let due: bool = soonest != 0 && soonest <= std.rt.monotonic_ns();
+    let host: u64 = page_deque_at(page, 0);
+    if due || (polls && (pool_ld(d + DQ_TOP) < pool_ld(d + DQ_BOTTOM) || pool_ld(host + DQ_TOP) < pool_ld(host + DQ_BOTTOM)
+        || pool_inj_has_work_on(page) || pool_p_over(page) || pool_left_on(page, d) != 0))
+    {
+        rt_store_u64(d, DQ_TICK, POOL_INJ_POLL_TICK);
+        return 0
+    }
+    if !polls { return lane_take_stack(d) }
+    // A few that talk to each other stay. A crowd is several such groups, and some may go elsewhere.
+    if pool_ld(d + DQ_LANE) - pool_ld(d + DQ_BOTTOM) > STACK_GROUP { lane_feed(d) }
+    lane_take_oldest(d)
+}
+
+/// Leaves ready stack `rec` in the running job's lane, to be switched to when that job waits, if it does so
+/// soon ([[SR_QUICK]]). No thread is woken for it: the rescue thread's next look finds it if the job runs on.
+@overflow(wrap)
+priv fn stack_keep(page: u64, me: u64, rec: u64) -> bool {
+    let own: u64 = tls_get(TLS_STACK);
+    if own == 0 || me >= POOL_MAX_SLOTS || pool_ld(own + SR_QUICK) == 0 || tls_get(TLS_POOL_RUN_HEAD) == 0 { return false }
+    if tls_get(TLS_LANE) == 0 && !lane_open(page, me, current_root_tag(page), false) { return false }
+    if !lane_leave_stack(tls_get(TLS_LANE), rec) { return false }
+    lane_watch(page);
+    true
+}
+
+/// Notes at a wait how long the job's run took, if [[stack_note_start]] saw it begin.
+@inline
+@overflow(wrap)
+priv fn stack_note_run(rec: u64) {
+    let since: u64 = rt_load_u64(rec, SR_SINCE);
+    if since == 0 { return () }
+    let messages: u64 = std.num.max(tls_get(TLS_MESSAGES) - rt_load_u64(rec, SR_MESSAGES), 2);
+    let most: u64 = std.num.min(messages * STACK_QUICK_NS, STACK_QUICK_MOST_NS);
+    let took: u64 = std.rt.monotonic_ns() - since;
+    // One slow run may be the host's doing.
+    rt_store_u64(rec, SR_QUICK, if took < most { STACK_QUICK_LOOKS } else { sub_sat_u64(rt_load_u64(rec, SR_QUICK), 1) })
+}
+
+/// Takes the time as the job on `rec` goes on after a wait: always until it proves quick, then now and then.
+@inline
+@overflow(wrap)
+priv fn stack_note_start(rec: u64) {
+    let runs: u64 = rt_load_u64(rec, SR_RUNS) + 1;
+    rt_store_u64(rec, SR_RUNS, runs);
+    let looks: bool = rt_load_u64(rec, SR_QUICK) == 0 || runs % STACK_LOOK_EVERY == 0;
+    rt_store_u64(rec, SR_SINCE, if looks { std.rt.monotonic_ns() } else { 0 });
+    if looks { rt_store_u64(rec, SR_MESSAGES, tls_get(TLS_MESSAGES)) }
+}
+
+/// Goes on with stack `rec` on slot `me` until it waits again or ends.
+@overflow(wrap)
+priv fn stack_run(page: u64, rec: u64, me: u64) {
+    let own: u64 = tls_get(TLS_STACK);
+    let cur: u64 = if own != 0 { own } else { tls_get(TLS_STACK_BASE) };
+    if cur == 0 { stack_visit(page, rec, me); return () }
+    rt_store_u64(cur, SR_SLOT, me);
+    stack_words_save(page, cur, me);
+    stack_go_on(page, rec, cur, me);
+    stack_leave(cur, rec, 0)
+}
+
+/// Readies the thread for ready stack `rec`, which goes back to `home` when it waits or ends.
+@inline
+@overflow(wrap)
+priv fn stack_go_on(page: u64, rec: u64, home: u64, me: u64) {
+    rt_store_u64(rec, SR_HOME, home);
+    rt_store_u64(rec, SR_SLOT, me);
+    std.rt.atomic_store_at<u32>(rec + SR_STATE, STACK_RUNS, std.sync.Ordering.Relaxed);
+    stack_words_load(page, rec, me)
+}
+
+/// [[stack_run]] on a thread that runs on its own stack and is no pool worker: slot 0's. It comes back here when
+/// that stack waits or ends.
+@overflow(wrap)
+priv fn stack_visit(page: u64, rec: u64, me: u64) {
+    let own = ThreadStack {};
+    let base: u64 = thread_stack_addr(own);
+    tls_set(TLS_STACK_BASE, base);
+    stack_run(page, rec, me);
+    tls_set(TLS_STACK_BASE, 0);
+    // The host may go on with code of its own now.
+    lane_shut();
+    let _ = std.u64.black_box(base);
+}
+
+/// Runs `job` for slot 0 on a stack that can be set aside, so that a job which waits leaves the host's thread
+/// free. `false`, and nothing ran, where there is none.
+@overflow(wrap)
+priv fn stack_guest(page: u64, job: PoolJob, exec_depth: u64, prev_help: u64) -> bool {
+    if tls_get(TLS_STACK) != 0 || tls_get(TLS_STACK_BASE) != 0 || tls_get(std.sync.TLS_EXPORT_DEPTH) != 0 { return false }
+    if page != rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0) { return false }
+    // `ready` expects the one C entry every worker's stack has below it.
+    let frames: u64 = tls_get(TLS_C_FRAMES);
+    tls_set(TLS_C_FRAMES, 1);
+    let lot: u64 = stack_lot_wanted(page);
+    tls_set(TLS_C_FRAMES, frames);
+    if lot == 0 { return false }
+    let rec: u64 = stack_take(lot, 0);
+    if rec == 0 { return false }
+    let own = ThreadStack {};
+    let base: u64 = thread_stack_addr(own);
+    tls_set(TLS_STACK_BASE, base);
+    rt_store_u64(base, SR_SLOT, 0);
+    stack_words_save(page, base, 0);
+    stack_begin(page, rec, 0, true);
+    rt_store_u64(rec, SR_HOME, base);
+    pool_write_job_raw(rec + SR_JOB, job, 0);
+    rt_store_u64(rec, SR_JOB_EXEC, exec_depth);
+    rt_store_u64(rec, SR_JOB_HELP, prev_help);
+    stack_leave(base, rec, 0);
+    tls_set(TLS_STACK_BASE, 0);
+    lane_shut();
+    stack_mind_timers(page, 0);
+    let _ = std.u64.black_box(base);
+    true
+}
+
+/// The whole life of a [[stack_guest]] stack.
+@overflow(wrap)
+priv fn stack_guest_main(rec: u64) {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    let job: PoolJob = pool_read(rec + SR_JOB);
+    pool_st(rec + SR_JOB + JOB_CODE, 0);
+    pool_run_on_exec(page, job, rt_load_u64(rec, SR_SLOT), rt_load_u64(rec, SR_JOB_EXEC), rt_load_u64(rec, SR_JOB_HELP), false,
+        false, rt_state_get(STATE_ARENA_CAP), false);
+    stack_end(page)
+}
+
+/// Ends the running stack, whose job waited off its thread at least once: the frames that called the job
+/// belong to a worker loop some other stack goes on with. Never returns.
+@overflow(wrap)
+priv fn stack_end(page: u64) {
+    let rec: u64 = tls_get(TLS_STACK);
+    let me: u64 = rt_load_u64(rec, SR_SLOT);
+    let home: u64 = rt_load_u64(rec, SR_HOME);
+    stack_words_load(page, home, me);
+    stack_leave(rec, home, rec | 1)
+}
+
+/// Whether the running job waited off its thread since its stack was fresh.
+@inline
+@overflow(wrap)
+priv fn stack_moved() -> bool {
+    let rec: u64 = tls_get(TLS_STACK);
+    rec != 0 && rt_load_u64(rec, SR_MOVED) != 0
+}
+
+/// The slot this stack runs on now that a job called by slot `me` returned.
+@inline
+@overflow(wrap)
+priv fn stack_slot_after(me: u64) -> u64 {
+    let rec: u64 = tls_get(TLS_STACK);
+    if rec == 0 || me >= POOL_MAX_SLOTS { me } else { rt_load_u64(rec, SR_SLOT) }
+}
+
+/// Switches from the stack of record `from` to that of `to`; `left` is what `to` settles.
+@inline
+@overflow(wrap)
+priv fn stack_leave(from: u64, to: u64, left: u64) {
+    tls_set(TLS_STACK_LEFT, left);
+    tls_set(TLS_STACK, if to == tls_get(TLS_STACK_BASE) { 0 } else { to });
+    provide { StackSys } { StackSys.switch_stack(from + SR_SP, to + SR_SP) };
+    stack_settle()
+}
+
+/// Publishes the stack this one took over from, now that its registers are saved.
+@overflow(wrap)
+priv fn stack_settle() {
+    let left: u64 = tls_get(TLS_STACK_LEFT);
+    if left == 0 { return () }
+    tls_set(TLS_STACK_LEFT, 0);
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    let own: u64 = tls_get(TLS_STACK);
+    let me: u64 = rt_load_u64(if own != 0 { own } else { tls_get(TLS_STACK_BASE) }, SR_SLOT);
+    let lot: u64 = stack_lot(page);
+    if (left & 1) != 0 { stack_give(lot, me, left - 1) } else { stack_set_aside(page, lot, me, left) }
+}
+
+/// Lists stack `rec` under its word and in slot `me`'s timers, or queues it when the word changed already.
+@overflow(wrap)
+priv fn stack_set_aside(page: u64, lot: u64, me: u64, rec: u64) {
+    rt_store_u64(rec, SR_MOVED, 1);
+    let addr: u64 = rt_load_u64(rec, SR_ADDR);
+    let deadline: u64 = rt_load_u64(rec, SR_DEADLINE);
+    if addr == 0 {
+        std.rt.atomic_store_at<u32>(rec + SR_STATE, STACK_WAITS, std.sync.Ordering.Release);
+        if !stack_timer_add(lot, me, rec, deadline) { stack_enqueue(page, me, rec) }
+        return ()
+    }
+    let b: u64 = lot_bucket(lot, addr);
+    // The bucket's `SeqCst` update stands between this store and the loads below, so either they see what a waker
+    // or a cancel changed, or that one sees the bucket counted or the state.
+    std.rt.atomic_store_at<u32>(rec + SR_STATE, STACK_ARMS, std.sync.Ordering.Release);
+    let word: u64 = bucket_lock(b, 2);
+    let listed: bool = std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.SeqCst) == rt_load_u64(rec, SR_EXPECT).to_u32()
+        && !stack_fired(rec) && (deadline == 0 || stack_timer_add(lot, me, rec, deadline));
+    if listed {
+        let tail: u64 = rt_load_u64(b, BK_TAIL);
+        rt_store_u64(rec, SR_NEXT, 0);
+        rt_store_u64(rec, SR_PREV, tail);
+        if tail == 0 { rt_store_u64(b, BK_HEAD, rec) } else { rt_store_u64(tail, SR_NEXT, rec) }
+        rt_store_u64(b, BK_TAIL, rec);
+        std.rt.atomic_store_at<u32>(rec + SR_STATE, STACK_WAITS, std.sync.Ordering.Release)
+    }
+    bucket_unlock(b, if listed { word } else { word - 2 });
+    if listed || stack_keep(page, me, rec) { return () }
+    // A worker's loop that goes on here takes it next.
+    if tls_get(TLS_POOL_RUN_HEAD) != 0 || !stack_push_own(page, me, rec) { stack_enqueue(page, me, rec) }
+}
+
+/// Whether the word that ends the cancelable wait of `rec` is set.
+@inline
+@overflow(wrap)
+priv fn stack_fired(rec: u64) -> bool {
+    let a: u64 = pool_ld(rec + SR_FIRED);
+    a != 0 && std.rt.atomic_load_at<u32>(a, std.sync.Ordering.SeqCst) != 0
+}
+
+/// Locks bucket `b` and adds `more` to its word. Returns the word for [[bucket_unlock]].
+@inline
+@overflow(wrap)
+priv fn bucket_lock(b: u64, more: u64) -> u64 {
+    loop (tries: u64 = 0) {
+        let w: u64 = pool_ld(b + BK_WORD);
+        if (w & 1) == 0 && std.rt.atomic_cas_at<u64>(b + BK_WORD, w, (w + more) | 1, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 {
+            break w + more
+        }
+        // The holder does a few stores and no call that waits, but the host may take its CPU.
+        if tries < 128 { spin_loop_hint() } else { std.rt.park_u32_timeout(b + BK_WORD, (w & 0xFFFF_FFFF).to_u32(), 20_000) }
+        continue(tries + 1)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bucket_unlock(b: u64, word: u64) { std.rt.atomic_store_at<u64>(b + BK_WORD, word, std.sync.Ordering.Release) }
+
+/// Makes the caller, who holds its bucket's lock, the owner of listed stack `rec`. `false` when a timer was first.
+@inline
+@overflow(wrap)
+priv fn stack_claim(rec: u64) -> bool {
+    if rt_load_u64(rec, SR_DEADLINE) != 0 {
+        return std.rt.atomic_cas_at<u32>(rec + SR_STATE, STACK_WAITS, STACK_TAKEN, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed).1
+    }
+    std.rt.atomic_store_at<u32>(rec + SR_STATE, STACK_TAKEN, std.sync.Ordering.Relaxed);
+    true
+}
+
+/// [[stack_cancel]] on the pool's page.
+@overflow(wrap)
+priv fn stack_cancel_on(page: u64, rec: u64) {
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    // One that runs looks at the word before it waits again.
+    if std.rt.atomic_load_at<u32>(rec + SR_STATE, std.sync.Ordering.Acquire) == STACK_RUNS { return () }
+    let addr: u64 = pool_ld(rec + SR_ADDR);
+    if addr == 0 { return () }
+    let b: u64 = lot_bucket(stack_lot(page), addr);
+    let word: u64 = bucket_lock(b, 0);
+    let hit: bool = std.rt.atomic_load_at<u32>(rec + SR_STATE, std.sync.Ordering.Acquire) == STACK_WAITS
+        && pool_ld(rec + SR_ADDR) == addr && pool_ld(rec + SR_FIRED) != 0 && stack_claim(rec);
+    if hit { stack_unlist(b, rec) }
+    bucket_unlock(b, if hit { word - 2 } else { word });
+    if hit { rt_store_u64(rec, SR_CHAIN, 0); stack_enqueue_chain(page, rec) }
+}
+
+/// Wakes up to `n` stacks that wait on `addr`, oldest first, and returns how many. `told` is their [[SR_TOLD]].
+@overflow(wrap)
+priv fn stack_wake_on(page: u64, addr: u64, n: u64, told: u64) -> u64 {
+    let b: u64 = lot_bucket(stack_lot(page), addr);
+    let woken: u64 = 0;
+    let first: u64 = 0;
+    let last: u64 = 0;
+    let word: u64 = bucket_lock(b, 0);
+    loop (rec: u64 = rt_load_u64(b, BK_HEAD)) {
+        if rec == 0 || woken == n { break }
+        let next: u64 = rt_load_u64(rec, SR_NEXT);
+        if rt_load_u64(rec, SR_ADDR) == addr && stack_claim(rec) {
+            stack_unlist(b, rec);
+            rt_store_u64(rec, SR_TOLD, told);
+            rt_store_u64(rec, SR_CHAIN, 0);
+            if last == 0 { first = rec } else { rt_store_u64(last, SR_CHAIN, rec) }
+            last = rec;
+            woken = woken + 1
+        }
+        continue(next)
+    }
+    bucket_unlock(b, word - 2 * woken);
+    if first != 0 { stack_enqueue_chain(page, first) }
+    woken
+}
+
+/// Takes `rec` out of bucket `b`, whose lock the caller holds and whose word it lowers.
+priv fn stack_unlist(b: u64, rec: u64) {
+    let next: u64 = rt_load_u64(rec, SR_NEXT);
+    let prev: u64 = rt_load_u64(rec, SR_PREV);
+    if prev == 0 { rt_store_u64(b, BK_HEAD, next) } else { rt_store_u64(prev, SR_NEXT, next) }
+    if next == 0 { rt_store_u64(b, BK_TAIL, prev) } else { rt_store_u64(next, SR_PREV, prev) }
+}
+
+/// Queues the stacks linked by [[SR_CHAIN]] from `first`, then wakes workers for them once.
+@overflow(wrap)
+priv fn stack_enqueue_chain(page: u64, first: u64) {
+    let own: u64 = tls_get(TLS_STACK);
+    let me: u64 = if own != 0 { rt_load_u64(own, SR_SLOT) } else { pool_slot_peek(page) };
+    if rt_load_u64(first, SR_CHAIN) == 0 && stack_keep(page, me, first) { return () }
+    let since: u64 = if own == 0 { 0 } else { rt_load_u64(own, SR_SINCE) };
+    let began: u64 = if since == 0 { 0 } else { std.rt.monotonic_ns() };
+    loop (rec: u64 = first) {
+        if rec == 0 { break }
+        let next: u64 = rt_load_u64(rec, SR_CHAIN);
+        if !stack_push_own(page, me, rec) { stack_inject(page, rec) }
+        continue(next)
+    }
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    stack_call(page);
+    // The job did not compute meanwhile: a slow wake must not make it look like one that does.
+    if since != 0 { rt_store_u64(own, SR_SINCE, since + (std.rt.monotonic_ns() - began)) }
+}
+
+/// Wakes a worker for stacks just queued, where one may be needed. With no CPU free it would only push a job that
+/// computes aside, for a message perhaps: once in [[STACK_CALL_NS]] is enough then, and it finds several.
+@overflow(wrap)
+priv fn stack_call(page: u64) {
+    if !pool_need_wake_after_seqcst(page) { return () }
+    if pool_p_held_seqcst(page) >= pool_target_on(page) {
+        let at: u64 = stack_lot(page) + LOT_CALLED_AT;
+        let last: u64 = pool_ld(at);
+        let now: u64 = std.rt.monotonic_ns();
+        if sub_sat_u64(now, last) < STACK_CALL_NS { return () }
+        if !std.rt.atomic_cas_at<u64>(at, last, now, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed).1 { return () }
+    }
+    pool_wake_or_spawn_on(page, 0, true)
+}
+
+priv fn stack_enqueue(page: u64, me: u64, rec: u64) {
+    if !stack_push_own(page, me, rec) { stack_inject(page, rec); return () }
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    stack_call(page);
+}
+
+/// Pushes stack `rec` on the deque of `me`, the calling worker's slot. `false` when it has no room there.
+@overflow(wrap)
+priv fn stack_push_own(page: u64, me: u64, rec: u64) -> bool {
+    if me == 0 || me >= POOL_MAX_SLOTS { return false }
+    lane_shut();
+    let d: u64 = page_deque_at(page, me);
+    let ring: u64 = rt_load_u64(d, DQ_RING);
+    let b: u64 = pool_ld(d + DQ_BOTTOM);
+    if ring == 0 || b - std.rt.atomic_load_at<u64>(d + DQ_TOP, std.sync.Ordering.Acquire) >= RING_SLOTS { return false }
+    let job = PoolJob { code: STACK_JOB, live: 0, pay: 8, tag: 0, e0: rec, e1: 0, e2: 0, e3: 0, e4: 0 };
+    let st_a: u64 = dq_stamp_addr(d, b);
+    let stamp: u64 = if st_a != 0 { dq_next_push_seq(d) } else { 0 };
+    if st_a != 0 {
+        std.rt.atomic_store_at<u64>(st_a, STAMP_WRITING, std.sync.Ordering.Relaxed);
+        std.sync.fence(std.sync.Ordering.Release)
+    }
+    pool_write_job_raw(ring + ((b & RING_MASK) << 6), job, 0);
+    if st_a != 0 { std.rt.atomic_store_at<u64>(st_a, stamp, std.sync.Ordering.Release) }
+    std.rt.atomic_store_at<u64>(d + DQ_BOTTOM, b + 1, std.sync.Ordering.Release);
+    true
+}
+
+/// Queues stack `rec` on the injector, waiting for room: a job that already started cannot be refused.
+priv fn stack_inject(page: u64, rec: u64) {
+    let env = JobEnv { cell: rec, w1: 0, w2: 0, w3: 0, w4: 0 };
+    loop {
+        if pool_inject_on(page, 0, STACK_JOB, job_env_addr(env), 8, 0) { break }
+        pool_yield()
+    }
+}
+
+/// The first frames of a fresh stack: the worker loop of the slot it was begun for.
+@c_fn("blood_rt_stack_entry") @overflow(wrap)
+pub fn stack_entry() -> u64 {
+    stack_settle();
+    let rec: u64 = tls_get(TLS_STACK);
+    if pool_ld(rec + SR_JOB + JOB_CODE) != 0 { stack_guest_main(rec) }
+    pool_worker_loop_body(rt_load_u64(rec, SR_SLOT), tls_get(TLS_WORKER_CTX), rt_load_u64(rec, SR_AGAIN) != 0);
+    // The worker is done. The loop may have gone on to other stacks since this one began.
+    let last: u64 = tls_get(TLS_STACK);
+    let base: u64 = tls_get(TLS_STACK_BASE);
+    tls_set(TLS_STACK, 0);
+    tls_set(TLS_STACK_LEFT, last);
+    provide { StackSys } { StackSys.switch_stack(last + SR_SP, base + SR_SP) };
+    0
+}
+
+/// Runs the loop of slot `me`'s worker on a stack that can be set aside, until the worker ends. `false`, and
+/// nothing ran, where no job may ever wait off its thread.
+@overflow(wrap)
+priv fn stack_host(page: u64, me: u64) -> bool {
+    let base: u64 = tls_get(TLS_STACK_BASE);
+    let lot: u64 = stack_lot_wanted(page);
+    if lot == 0 { return false }
+    let rec: u64 = stack_take(lot, me);
+    if rec == 0 { return false }
+    rt_store_u64(base, SR_SLOT, me);
+    stack_words_save(page, base, me);
+    stack_begin(page, rec, me, false);
+    tls_set(TLS_STACK_LEFT, 0);
+    tls_set(TLS_STACK, rec);
+    provide { StackSys } { StackSys.switch_stack(base + SR_SP, rec + SR_SP) };
+    let last: u64 = tls_get(TLS_STACK_LEFT);
+    tls_set(TLS_STACK_LEFT, 0);
+    stack_words_put(base);
+    // The slot may have a new owner by now, so its own free list is off limits.
+    lot_free(lot, last, last, 1);
+    true
+}
+
+/// Makes free stack `rec` start at [[stack_entry]] on slot `me`, and readies the thread for it; `again` when the
+/// slot's worker already ran.
+@overflow(wrap)
+priv fn stack_begin(page: u64, rec: u64, me: u64, again: bool) {
+    stack_make(rec, me, again);
+    stack_words_put(rec);
+    stack_arena_load(page, rec, me);
+    let d: u64 = page_deque_at(page, me);
+    pool_st(d + DQ_HELP, 0);
+    if again { std.rt.atomic_store_at<u64>(d + DQ_BUSY, DQ_IDLE, std.sync.Ordering.SeqCst) }
+}
+
+/// The record of a fresh stack that starts at [[stack_entry]] on slot `me`.
+@overflow(wrap)
+priv fn stack_make(rec: u64, me: u64, again: bool) {
+    if std.os.target_os() != 0u8 { return () }
+    if false { let _ = stack_entry(); () }
+    let sp: u64 = rec - 64;
+    for i: u64 in 0..6 { rt_store_u64(sp, i * 8, 0) }
+    rt_store_u64(sp, 48, std.ffi.CFn.raw(provide { StackEntrySys } { StackEntrySys.entry() }));
+    rt_store_u64(sp, 56, 0);
+    rt_store_u64(rec, SR_SP, sp);
+    rt_store_u64(rec, SR_HOME, 0);
+    rt_store_u64(rec, SR_MOVED, 0);
+    rt_store_u64(rec, SR_SLOT, me);
+    rt_store_u64(rec, SR_AGAIN, if again { 1 } else { 0 });
+    rt_store_u64(rec, SR_HELP, 0);
+    rt_store_u64(rec, SR_BUSY, DQ_IDLE);
+    rt_store_u64(rec, SR_QUICK, 0);
+    rt_store_u64(rec, SR_SINCE, 0);
+    rt_store_u64(rec, SR_RUNS, 0);
+    for i: u64 in 0..22 { rt_store_u64(rec, SR_WORDS + i * 8, 0) }
+    rt_store_u64(rec, SR_SCOPE, 0);
+    rt_store_u64(rec, SR_ARENA, 0);
+    rt_store_u64(rec, SR_FIRED, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stack_words_move(dst: u64, src: u64, n: u64) { rt_memcpy(dst, 0, src, 0, n * 8) }
+
+/// Copies the thread-local words that belong to a job between the thread's [[RtTls]] block at `tls` and `rec`.
+@inline(always)
+@overflow(wrap)
+priv fn stack_words(tls: u64, rec: u64, keep: bool) {
+    let at: u64 = rec + SR_WORDS;
+    if keep {
+        stack_words_move(at, tls + TLS_POOL_RUN_HEAD, 6);
+        stack_words_move(at + 48, tls + TLS_CANCEL_WAIT, 8);
+        stack_words_move(at + 112, tls + TLS_NATIVE_JOIN_LIVE, 3);
+        stack_words_move(at + 136, tls + TLS_MASK_DEPTH, 3);
+        rt_store_u64(at, 160, rt_load_u64(tls, TLS_CONT_END));
+        rt_store_u64(at, 168, rt_load_u64(tls, TLS_C_FRAMES))
+    } else {
+        stack_words_move(tls + TLS_POOL_RUN_HEAD, at, 6);
+        stack_words_move(tls + TLS_CANCEL_WAIT, at + 48, 6);
+        rt_store_u64(tls, TLS_UNWIND_CLEANUP_HEAD, rt_load_u64(at, 104));
+        stack_words_move(tls + TLS_NATIVE_JOIN_LIVE, at + 112, 3);
+        stack_words_move(tls + TLS_MASK_DEPTH, at + 136, 3);
+        rt_store_u64(tls, TLS_CONT_END, rt_load_u64(at, 160));
+        rt_store_u64(tls, TLS_C_FRAMES, rt_load_u64(at, 168))
+    }
+}
+
+/// Keeps in `rec` what the job on it left in the thread and in slot `me`.
+@overflow(wrap)
+priv fn stack_words_save(page: u64, rec: u64, me: u64) {
+    stack_words(rt_tls_addr<RtTls>(), rec, true);
+    rt_store_u64(rec, SR_SCOPE, rt_state_get(STATE_ACTIVE_SCOPE));
+    // An empty arena block stays with the thread.
+    let arena: u64 = rt_state_get(STATE_ARENA_BASE);
+    let wm: u64 = if arena == 0 { 0 } else { rt_state_get(STATE_ARENA_WM) };
+    let drops: u64 = if arena == 0 { 0 } else { rt_state_get(STATE_ARENA_DROPS) };
+    let used: bool = wm != 0 || drops != 0;
+    rt_store_u64(rec, SR_ARENA, if used { arena } else { 0 });
+    if used {
+        rt_store_u64(rec, SR_ARENA_WM, wm);
+        rt_store_u64(rec, SR_ARENA_DROPS, drops);
+        stack_arena_set(0, 0, 0)
+    }
+    let d: u64 = page_deque_at(page, me);
+    rt_store_u64(rec, SR_HELP, pool_ld(d + DQ_HELP));
+    rt_store_u64(rec, SR_BUSY, pool_ld(d + DQ_BUSY))
+}
+
+/// Puts back in the thread and in slot `me` what [[stack_words_save]] kept in `rec`.
+@overflow(wrap)
+priv fn stack_words_load(page: u64, rec: u64, me: u64) {
+    stack_words_put(rec);
+    stack_arena_load(page, rec, me);
+    let d: u64 = page_deque_at(page, me);
+    pool_st(d + DQ_HELP, rt_load_u64(rec, SR_HELP));
+    let busy: u64 = rt_load_u64(rec, SR_BUSY);
+    if pool_ld(d + DQ_BUSY) != busy { std.rt.atomic_store_at<u64>(d + DQ_BUSY, busy, std.sync.Ordering.SeqCst) }
+}
+
+@inline
+@overflow(wrap)
+priv fn stack_arena_set(arena: u64, wm: u64, drops: u64) {
+    rt_state_set(STATE_ARENA_BASE, arena);
+    rt_state_set(STATE_ARENA_WM, wm);
+    rt_state_set(STATE_ARENA_DROPS, drops)
+}
+
+/// Gives the thread the arena block of `rec`, or an empty one when `rec` holds none.
+@overflow(wrap)
+priv fn stack_arena_load(page: u64, rec: u64, me: u64) {
+    let have: u64 = rt_state_get(STATE_ARENA_BASE);
+    let arena: u64 = rt_load_u64(rec, SR_ARENA);
+    if arena == 0 && (have != 0 || rt_state_get(STATE_ARENA_CAP) < ARENA_TAIL_BYTES) { return () }
+    let ls: u64 = lot_slot(stack_lot(page), me);
+    let n: u64 = rt_load_u64(ls, LS_ARENA_COUNT);
+    if arena != 0 {
+        stack_arena_set(arena, rt_load_u64(rec, SR_ARENA_WM), rt_load_u64(rec, SR_ARENA_DROPS));
+        rt_store_u64(rec, SR_ARENA, 0);
+        if have == 0 { return () }
+        if n == LS_ARENA_KEEP { arena_block_free(have); return () }
+        rt_store_u64(ls + LS_ARENAS, n * 8, have);
+        rt_store_u64(ls, LS_ARENA_COUNT, n + 1)
+    } else if n != 0 {
+        rt_store_u64(ls, LS_ARENA_COUNT, n - 1);
+        stack_arena_set(rt_load_u64(ls + LS_ARENAS, (n - 1) * 8), 0, 0)
+    } else {
+        let _ = worker_try_enter();
+    }
+}
+
+@overflow(wrap)
+priv fn stack_words_put(rec: u64) {
+    stack_words(rt_tls_addr<RtTls>(), rec, false);
+    rt_state_set(STATE_ACTIVE_SCOPE, rt_load_u64(rec, SR_SCOPE))
+}
+
+/// In [[POOL_LOT_OFF]] instead of a lot: every job on this pool keeps its thread.
+priv const LOT_REFUSED: u64 = 1
+
+/// The lot of `page`, `0` before the first worker that can use one.
+@inline
+@overflow(wrap)
+priv fn stack_lot(page: u64) -> u64 {
+    let lot: u64 = std.rt.atomic_load_at<u64>(page + POOL_LOT_OFF, std.sync.Ordering.Acquire);
+    if lot == LOT_REFUSED { 0 } else { lot }
+}
+
+/// The lot, opened if need be, or `0` where no job may ever wait off its thread.
+@inline
+@overflow(wrap)
+priv fn stack_lot_wanted(page: u64) -> u64 {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0 || provide { StackSys } { StackSys.ready() } == 0 { return 0 }
+    if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0 || std.rt.lockdep_active_tls() || rt_prof_active() { return 0 }
+    stack_lot_open(page)
+}
+
+@cold
+@overflow(wrap)
+priv fn stack_lot_open(page: u64) -> u64 {
+    let have: u64 = std.rt.atomic_load_at<u64>(page + POOL_LOT_OFF, std.sync.Ordering.Acquire);
+    if have != 0 { return stack_lot(page) }
+    let bytes: u64 = LOT_SLOTS + POOL_MAX_SLOTS * LOT_SLOT_STRIDE;
+    let got: u64 = stack_map(bytes);
+    if got == 0 { return 0 }
+    let _ = turns_ready(got);
+    let (old, won): (u64, bool) = std.rt.atomic_cas_at<u64>(page + POOL_LOT_OFF, 0, got, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire);
+    if won { return got }
+    if std.os.target_os() == 0u8 { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(got, bytes) }; }
+    if old == LOT_REFUSED { 0 } else { old }
+}
+
+/// Opens the lot, with room for its first stacks, for the thread that starts the pool: it is still alone, and later
+/// every new thread would want both at once.
+@overflow(wrap)
+priv fn stack_lot_ahead(page: u64) {
+    let frames: u64 = tls_get(TLS_C_FRAMES);
+    tls_set(TLS_C_FRAMES, 1);
+    let lot: u64 = stack_lot_wanted(page);
+    tls_set(TLS_C_FRAMES, frames);
+    if lot == 0 || !std.rt.mutex_try_lock_at(lot + LOT_LOCK, lot + LOT_OWNER) { return () }
+    let _ = lot_has_fresh(lot);
+    std.rt.mutex_unlock_at(lot + LOT_LOCK, lot + LOT_OWNER)
+}
+
+/// Whether `lot`, locked, has a stack that nobody has used yet, after mapping more if it had none.
+@overflow(wrap)
+priv fn lot_has_fresh(lot: u64) -> bool {
+    if rt_load_u64(lot, LOT_FRESH) != rt_load_u64(lot, LOT_FRESH_END) { return true }
+    let got: u64 = stack_map(STACKS_MAPPED * STACK_STRIDE + STACK_LEAD);
+    if got == 0 { return false }
+    rt_store_u64(lot, LOT_FRESH, got + STACK_LEAD);
+    rt_store_u64(lot, LOT_FRESH_END, got + STACK_LEAD + STACKS_MAPPED * STACK_STRIDE);
+    true
+}
+
+/// Zeroed memory the host backs page by page, or `0`.
+@cold
+@overflow(wrap)
+priv fn stack_map(bytes: u64) -> u64 {
+    if std.os.target_os() != 0u8 { return 0 }
+    let got: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON | LINUX_MAP_NORESERVE | LINUX_MAP_STACK, -1, 0)
+    };
+    if got == std.rt.MAP_FAILED { return 0 }
+    let _ = provide { std.rt.RtSys } { std.rt.RtSys.madvise(got, bytes, LINUX_MADV_NOHUGEPAGE) };
+    got
+}
+
+@inline
+@overflow(wrap)
+priv fn lot_bucket(lot: u64, addr: u64) -> u64 {
+    lot + LOT_BUCKETS + ((((addr >> 2) * 0x9E37_79B9_7F4A_7C15u64) >> (64 - LOT_BUCKET_BITS)) << 6)
+}
+
+@inline
+@overflow(wrap)
+priv fn lot_slot(lot: u64, slot: u64) -> u64 { lot + LOT_SLOTS + slot * LOT_SLOT_STRIDE }
+
+/// A free stack for slot `me`, its caller's, or `0` when the host has no memory for one.
+@inline
+@overflow(wrap)
+priv fn stack_take(lot: u64, me: u64) -> u64 {
+    let ls: u64 = lot_slot(lot, me);
+    let rec: u64 = rt_load_u64(ls, LS_FREE);
+    if rec == 0 { return stack_take_more(lot, ls) }
+    rt_store_u64(ls, LS_FREE, rt_load_u64(rec, SR_NEXT));
+    rt_store_u64(ls, LS_FREE_COUNT, rt_load_u64(ls, LS_FREE_COUNT) - 1);
+    rec
+}
+
+/// Moves up to [[STACK_BATCH]] stacks to the free list of `ls` and returns one more: used ones, else new ones.
+@cold
+@overflow(wrap)
+priv fn stack_take_more(lot: u64, ls: u64) -> u64 {
+    std.rt.mutex_lock_no_hint_at(lot + LOT_LOCK, lot + LOT_OWNER);
+    let first: u64 = rt_load_u64(lot, LOT_FREE);
+    if first != 0 {
+        let last: u64 = first;
+        let n: u64 = 1;
+        while n < STACK_BATCH && rt_load_u64(last, SR_NEXT) != 0 { last = rt_load_u64(last, SR_NEXT); n = n + 1 }
+        rt_store_u64(lot, LOT_FREE, rt_load_u64(last, SR_NEXT));
+        rt_store_u64(lot, LOT_FREE_COUNT, rt_load_u64(lot, LOT_FREE_COUNT) - n);
+        std.rt.mutex_unlock_at(lot + LOT_LOCK, lot + LOT_OWNER);
+        rt_store_u64(last, SR_NEXT, 0);
+        rt_store_u64(ls, LS_FREE, rt_load_u64(first, SR_NEXT));
+        rt_store_u64(ls, LS_FREE_COUNT, n - 1);
+        return first
+    }
+    if !lot_has_fresh(lot) { std.rt.mutex_unlock_at(lot + LOT_LOCK, lot + LOT_OWNER); return 0 }
+    let base: u64 = rt_load_u64(lot, LOT_FRESH);
+    let want: u64 = std.num.clamp(rt_load_u64(ls, LS_GROWTH) * 2, 1, STACK_BATCH / 2);
+    let n: u64 = std.num.min(want, (rt_load_u64(lot, LOT_FRESH_END) - base) / STACK_STRIDE);
+    rt_store_u64(ls, LS_GROWTH, want);
+    let made: u64 = rt_load_u64(lot, LOT_MADE);
+    rt_store_u64(lot, LOT_FRESH, base + n * STACK_STRIDE);
+    rt_store_u64(lot, LOT_MADE, made + n);
+    std.rt.mutex_unlock_at(lot + LOT_LOCK, lot + LOT_OWNER);
+    let taken: u64 = 0;
+    for i: u64 in 0..n {
+        let at: u64 = base + i * STACK_STRIDE;
+        if !stack_guard(at) { break }
+        let rec: u64 = at + STACK_STRIDE - STACK_RECORD_BYTES - (((made + i) & 15) << 7);
+        rt_store_u64(rec, SR_NEXT, taken);
+        taken = rec;
+        rt_store_u64(ls, LS_FREE_COUNT, i)
+    }
+    if taken == 0 { return 0 }
+    rt_store_u64(ls, LS_FREE, rt_load_u64(taken, SR_NEXT));
+    taken
+}
+
+/// Makes the lowest page of the stack at `at` fault. A host without guard ranges needs a mapping of its own.
+@overflow(wrap)
+priv fn stack_guard(at: u64) -> bool {
+    if std.os.target_os() != 0u8 { return false }
+    provide { std.rt.RtSys } {
+        std.rt.RtSys.madvise(at, STACK_PAGE, LINUX_MADV_GUARD_INSTALL) == 0 || std.rt.RtSys.mprotect(at, STACK_PAGE, 0) == 0
+    }
+}
+
+@overflow(wrap)
+priv fn stack_give(lot: u64, me: u64, rec: u64) {
+    let ls: u64 = lot_slot(lot, me);
+    let n: u64 = rt_load_u64(ls, LS_FREE_COUNT) + 1;
+    rt_store_u64(rec, SR_NEXT, rt_load_u64(ls, LS_FREE));
+    rt_store_u64(ls, LS_FREE, rec);
+    rt_store_u64(ls, LS_FREE_COUNT, n);
+    if n < STACK_KEEP { return () }
+    // Half goes to the lot, and the most recently used half stays.
+    let keep: u64 = rec;
+    for _: u64 in 1..(STACK_KEEP / 2) { keep = rt_load_u64(keep, SR_NEXT) }
+    let first: u64 = rt_load_u64(keep, SR_NEXT);
+    rt_store_u64(keep, SR_NEXT, 0);
+    rt_store_u64(ls, LS_FREE_COUNT, STACK_KEEP / 2);
+    let last: u64 = first;
+    while rt_load_u64(last, SR_NEXT) != 0 { last = rt_load_u64(last, SR_NEXT) }
+    lot_free(lot, first, last, n - STACK_KEEP / 2)
+}
+
+/// Gives the lot the `n` stacks linked from `first` to `last`, without their memory once it has enough.
+@overflow(wrap)
+priv fn lot_free(lot: u64, first: u64, last: u64, n: u64) {
+    if std.os.target_os() == 0u8 && pool_ld(lot + LOT_FREE_COUNT) >= LOT_KEEP {
+        loop (rec: u64 = first) {
+            let top: u64 = rec & (0u64 - STACK_PAGE);
+            let low: u64 = top - (STACK_STRIDE - 2 * STACK_PAGE);
+            let _ = provide { std.rt.RtSys } { std.rt.RtSys.madvise(low, top - low, LINUX_MADV_DONTNEED) };
+            if rec == last { break }
+            continue(rt_load_u64(rec, SR_NEXT))
+        }
+    }
+    std.rt.mutex_lock_no_hint_at(lot + LOT_LOCK, lot + LOT_OWNER);
+    rt_store_u64(last, SR_NEXT, rt_load_u64(lot, LOT_FREE));
+    rt_store_u64(lot, LOT_FREE, first);
+    pool_st(lot + LOT_FREE_COUNT, rt_load_u64(lot, LOT_FREE_COUNT) + n);
+    std.rt.mutex_unlock_at(lot + LOT_LOCK, lot + LOT_OWNER)
+}
+
+/// The earliest deadline among slot `me`'s timers, or `0`.
+@inline
+@overflow(wrap)
+priv fn stack_soonest(page: u64, me: u64) -> u64 {
+    let lot: u64 = stack_lot(page);
+    if lot == 0 { 0 } else { pool_ld(lot_slot(lot, me) + LS_SOONEST) }
+}
+
+/// Queues the stacks of slot `slot` whose deadline is before `now`, up to [[TIMER_BATCH]].
+@overflow(wrap)
+priv fn stack_fire_due(page: u64, slot: u64, now: u64) {
+    let lot: u64 = stack_lot(page);
+    let ls: u64 = lot_slot(lot, slot);
+    let first: u64 = 0;
+    let last: u64 = 0;
+    std.rt.mutex_lock_no_hint_at(ls + LS_LOCK, ls + LS_OWNER);
+    let heap: u64 = rt_load_u64(ls, LS_HEAP);
+    for _: u64 in 0..TIMER_BATCH {
+        if rt_load_u64(ls, LS_HEAP_LEN) == 0 || rt_load_u64(heap, 0) > now { break }
+        let rec: u64 = rt_load_u64(heap, 8);
+        stack_timer_remove_at(ls, 0);
+        while std.rt.atomic_load_at<u32>(rec + SR_STATE, std.sync.Ordering.Acquire) == STACK_ARMS { spin_loop_hint() }
+        if std.rt.atomic_cas_at<u32>(rec + SR_STATE, STACK_WAITS, STACK_TAKEN, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed).1 {
+            rt_store_u64(rec, SR_CHAIN, 0);
+            if last == 0 { first = rec } else { rt_store_u64(last, SR_CHAIN, rec) }
+            last = rec
+        }
+        // A stack someone else woke may go on, and use its record again, from here.
+        std.rt.atomic_store_at<u64>(rec + SR_HEAP_SLOT, 0, std.sync.Ordering.Release)
+    }
+    std.rt.mutex_unlock_at(ls + LS_LOCK, ls + LS_OWNER);
+    if first == 0 { return () }
+    loop (rec: u64 = first) {
+        if rec == 0 { break }
+        let addr: u64 = rt_load_u64(rec, SR_ADDR);
+        if addr != 0 {
+            let b: u64 = lot_bucket(lot, addr);
+            let word: u64 = bucket_lock(b, 0);
+            stack_unlist(b, rec);
+            bucket_unlock(b, word - 2)
+        }
+        continue(rt_load_u64(rec, SR_CHAIN))
+    }
+    stack_enqueue_chain(page, first)
+}
+
+/// Asks the rescue thread to look after slot `me`'s timers while it runs a job that may be long.
+@inline
+@overflow(wrap)
+priv fn stack_mind_timers(page: u64, me: u64) {
+    let soonest: u64 = stack_soonest(page, me);
+    if soonest == 0 { return () }
+    let at: u64 = stack_lot(page) + LOT_RESCUE_AT;
+    let seen: u64 = pool_ld(at);
+    let due: u64 = soonest + TIMER_SLACK_NS;
+    if seen != 0 && due + TIMER_SLACK_NS > seen { return () }
+    if std.rt.atomic_cas_at<u64>(at, seen, due, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 { pool_rescue_wake_from_peer(page) }
+}
+
+/// How long slot `me` may sleep before one of its timers is due, from now on, or `0` for as long as it likes. One
+/// that is due already is fired here.
+@overflow(wrap)
+priv fn stack_sleep_ns(page: u64, me: u64) -> u64 {
+    let soonest: u64 = stack_soonest(page, me);
+    if soonest == 0 { return 0 }
+    let now: u64 = std.rt.monotonic_ns();
+    if soonest > now { return soonest - now }
+    stack_fire_due(page, me, now);
+    1
+}
+
+/// The rescue thread's look at the timers of busy workers and of slot 0, whose thread may be anywhere in the
+/// host's code: fires what is late, and returns how long from `now` until it has to look again, or `0` for not at
+/// all.
+@overflow(wrap)
+priv fn stack_rescue_timers(page: u64, now: u64) -> u64 {
+    let lot: u64 = stack_lot(page);
+    if lot == 0 || now == 0 { return 0 }
+    std.rt.atomic_store_at<u64>(lot + LOT_RESCUE_AT, 0, std.sync.Ordering.SeqCst);
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    let next: u64 = std.u64.MAX;
+    for s: u64 in 0..std.num.min(pool_active_slots(page), POOL_SLOTS) {
+        if s != 0 && pool_ld(page_deque_at(page, s) + DQ_BUSY) == DQ_IDLE { continue }
+        let soonest: u64 = pool_ld(lot_slot(lot, s) + LS_SOONEST);
+        if soonest == 0 { continue }
+        if soonest + TIMER_SLACK_NS <= now { stack_fire_due(page, s, now); soonest = pool_ld(lot_slot(lot, s) + LS_SOONEST) }
+        if soonest != 0 { next = std.num.min(next, soonest + TIMER_SLACK_NS) }
+    }
+    if next == std.u64.MAX { return 0 }
+    std.rt.atomic_store_at<u64>(lot + LOT_RESCUE_AT, next, std.sync.Ordering.SeqCst);
+    std.num.max(sub_sat_u64(next, now), TIMER_SLACK_NS / 4)
+}
+
+/// Adds `rec` to slot `me`'s timers. `false` when they are full or the host has no memory for them.
+@overflow(wrap)
+priv fn stack_timer_add(lot: u64, me: u64, rec: u64, deadline: u64) -> bool {
+    let ls: u64 = lot_slot(lot, me);
+    std.rt.mutex_lock_no_hint_at(ls + LS_LOCK, ls + LS_OWNER);
+    if rt_load_u64(ls, LS_HEAP) == 0 { rt_store_u64(ls, LS_HEAP, stack_map(TIMER_SLOTS * TIMER_BYTES)) }
+    let heap: u64 = rt_load_u64(ls, LS_HEAP);
+    let n: u64 = rt_load_u64(ls, LS_HEAP_LEN);
+    let ok: bool = heap != 0 && n < TIMER_SLOTS;
+    if ok {
+        std.rt.atomic_store_at<u64>(rec + SR_HEAP_SLOT, me + 1, std.sync.Ordering.Relaxed);
+        rt_store_u64(ls, LS_HEAP_LEN, n + 1);
+        stack_timer_sift_up(heap, n, deadline, rec);
+        pool_st(ls + LS_SOONEST, rt_load_u64(heap, 0))
+    }
+    std.rt.mutex_unlock_at(ls + LS_LOCK, ls + LS_OWNER);
+    ok
+}
+
+/// Takes `rec`, which runs again, out of the timers it is still in.
+@overflow(wrap)
+priv fn stack_timer_cancel(lot: u64, rec: u64) {
+    let at: u64 = std.rt.atomic_load_at<u64>(rec + SR_HEAP_SLOT, std.sync.Ordering.Acquire);
+    if at == 0 { return () }
+    let ls: u64 = lot_slot(lot, at - 1);
+    std.rt.mutex_lock_no_hint_at(ls + LS_LOCK, ls + LS_OWNER);
+    if std.rt.atomic_load_at<u64>(rec + SR_HEAP_SLOT, std.sync.Ordering.Acquire) != 0 {
+        stack_timer_remove_at(ls, rt_load_u64(rec, SR_HEAP_IX));
+        std.rt.atomic_store_at<u64>(rec + SR_HEAP_SLOT, 0, std.sync.Ordering.Relaxed)
+    }
+    std.rt.mutex_unlock_at(ls + LS_LOCK, ls + LS_OWNER)
+}
+
+/// Removes the timer at place `i` of `ls`, whose lock the caller holds.
+@overflow(wrap)
+priv fn stack_timer_remove_at(ls: u64, i: u64) {
+    let heap: u64 = rt_load_u64(ls, LS_HEAP);
+    let n: u64 = rt_load_u64(ls, LS_HEAP_LEN) - 1;
+    rt_store_u64(ls, LS_HEAP_LEN, n);
+    if i != n {
+        let deadline: u64 = rt_load_u64(heap, n * TIMER_BYTES);
+        let rec: u64 = rt_load_u64(heap, n * TIMER_BYTES + 8);
+        if i > 0 && deadline < rt_load_u64(heap, ((i - 1) / 4) * TIMER_BYTES) { stack_timer_sift_up(heap, i, deadline, rec) }
+        else { stack_timer_sift_down(heap, n, i, deadline, rec) }
+    }
+    pool_st(ls + LS_SOONEST, if n == 0 { 0 } else { rt_load_u64(heap, 0) })
+}
+
+@inline
+@overflow(wrap)
+priv fn stack_timer_put(heap: u64, i: u64, deadline: u64, rec: u64) {
+    rt_store_u64(heap, i * TIMER_BYTES, deadline);
+    rt_store_u64(heap, i * TIMER_BYTES + 8, rec);
+    rt_store_u64(rec, SR_HEAP_IX, i)
+}
+
+/// Puts a timer into the 4-ary heap at the free place `i` or above it.
+@overflow(wrap)
+priv fn stack_timer_sift_up(heap: u64, i: u64, deadline: u64, rec: u64) {
+    let at: u64 = i;
+    while at > 0 {
+        let up: u64 = (at - 1) / 4;
+        let d: u64 = rt_load_u64(heap, up * TIMER_BYTES);
+        if d <= deadline { break }
+        stack_timer_put(heap, at, d, rt_load_u64(heap, up * TIMER_BYTES + 8));
+        at = up
+    }
+    stack_timer_put(heap, at, deadline, rec)
+}
+
+/// Puts a timer into the 4-ary heap of `n` at the free place `i` or below it.
+@overflow(wrap)
+priv fn stack_timer_sift_down(heap: u64, n: u64, i: u64, deadline: u64, rec: u64) {
+    let at: u64 = i;
+    loop {
+        let child: u64 = at * 4 + 1;
+        if child >= n { break }
+        let best: u64 = child;
+        for c: u64 in (child + 1)..std.num.min(child + 4, n) {
+            if rt_load_u64(heap, c * TIMER_BYTES) < rt_load_u64(heap, best * TIMER_BYTES) { best = c }
+        }
+        let d: u64 = rt_load_u64(heap, best * TIMER_BYTES);
+        if d >= deadline { break }
+        stack_timer_put(heap, at, d, rt_load_u64(heap, best * TIMER_BYTES + 8));
+        at = best
+    }
+    stack_timer_put(heap, at, deadline, rec)
+}
+
+namespace std;
