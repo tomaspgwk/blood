@@ -429,4 +429,33 @@ test "timers fire in the order of their deadlines, and a removed one never fires
     assert left == 66 && pool_ld(ls + LS_SOONEST) == 0
 }
 
+test "a job lists its timer while it holds the bucket that the lock of the timers falls in" {
+    let jobs: u64 = 4
+    let recs = rt_alloc(jobs * STACK_RECORD_BYTES)
+    defer rt_free(recs)
+    provide { std.tasks.PoolTasks } {
+        let ids: Vec<u64> = [i for i in 0..jobs]
+        let end = monotonic_ns() + 100_000_000
+        let done = std.tasks.par_map(ids.view_of(), |k: u64| -> bool {
+            let page = pool_at(0)
+            let lot = stack_lot(page)
+            if lot == 0 { return true }
+            let me: u64 = POOL_SLOTS - 1
+            let b = lot_bucket(lot, lot_slot(lot, me) + LS_LOCK)
+            let rec = recs + k * STACK_RECORD_BYTES
+            while monotonic_ns() < end {
+                let word: u64 = if k == 0 { bucket_lock(b, 2) } else { 0 }
+                let added = stack_timer_add(lot, me, rec, std.u64.MAX / 2)
+                if k == 0 { bucket_unlock(b, word - 2) }
+                if !added { return false }
+                stack_timer_cancel(lot, rec)
+            }
+            true
+        })
+        for ok in done { assert ok }
+        let lot = stack_lot(pool_at(0))
+        assert lot == 0 || rt_load_u64(lot_slot(lot, POOL_SLOTS - 1), LS_HEAP_LEN) == 0
+    }
+}
+
 namespace std;

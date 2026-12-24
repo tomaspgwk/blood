@@ -122,8 +122,8 @@ priv const BK_TAIL: u64 = 32
 
 /// The earliest deadline in the slot's timer heap, `0` for none.
 priv const LS_SOONEST: u64 = 0
+/// Of the heap. A raw lock: a job takes it while it holds a bucket, and to wake a stack takes a bucket.
 priv const LS_LOCK: u64 = 8
-priv const LS_OWNER: u64 = 16
 priv const LS_HEAP: u64 = 24
 priv const LS_HEAP_LEN: u64 = 32
 /// Free stacks only the slot's owner touches.
@@ -1250,7 +1250,7 @@ priv fn stack_fire_due(page: u64, slot: u64, now: u64) {
     let ls: u64 = lot_slot(lot, slot);
     let first: u64 = 0;
     let last: u64 = 0;
-    std.rt.mutex_lock_no_hint_at(ls + LS_LOCK, ls + LS_OWNER);
+    std.rt.mutex_lock_raw(ls + LS_LOCK);
     let heap: u64 = rt_load_u64(ls, LS_HEAP);
     for _: u64 in 0..TIMER_BATCH {
         if rt_load_u64(ls, LS_HEAP_LEN) == 0 || rt_load_u64(heap, 0) > now { break }
@@ -1265,7 +1265,7 @@ priv fn stack_fire_due(page: u64, slot: u64, now: u64) {
         // A stack someone else woke may go on, and use its record again, from here.
         std.rt.atomic_store_at<u64>(rec + SR_HEAP_SLOT, 0, std.sync.Ordering.Release)
     }
-    std.rt.mutex_unlock_at(ls + LS_LOCK, ls + LS_OWNER);
+    std.rt.mutex_unlock_raw(ls + LS_LOCK);
     if first == 0 { return () }
     loop (rec: u64 = first) {
         if rec == 0 { break }
@@ -1332,7 +1332,7 @@ priv fn stack_rescue_timers(page: u64, now: u64) -> u64 {
 @overflow(wrap)
 priv fn stack_timer_add(lot: u64, me: u64, rec: u64, deadline: u64) -> bool {
     let ls: u64 = lot_slot(lot, me);
-    std.rt.mutex_lock_no_hint_at(ls + LS_LOCK, ls + LS_OWNER);
+    std.rt.mutex_lock_raw(ls + LS_LOCK);
     if rt_load_u64(ls, LS_HEAP) == 0 { rt_store_u64(ls, LS_HEAP, stack_map(TIMER_SLOTS * TIMER_BYTES)) }
     let heap: u64 = rt_load_u64(ls, LS_HEAP);
     let n: u64 = rt_load_u64(ls, LS_HEAP_LEN);
@@ -1343,7 +1343,7 @@ priv fn stack_timer_add(lot: u64, me: u64, rec: u64, deadline: u64) -> bool {
         stack_timer_sift_up(heap, n, deadline, rec);
         pool_st(ls + LS_SOONEST, rt_load_u64(heap, 0))
     }
-    std.rt.mutex_unlock_at(ls + LS_LOCK, ls + LS_OWNER);
+    std.rt.mutex_unlock_raw(ls + LS_LOCK);
     ok
 }
 
@@ -1353,12 +1353,12 @@ priv fn stack_timer_cancel(lot: u64, rec: u64) {
     let at: u64 = std.rt.atomic_load_at<u64>(rec + SR_HEAP_SLOT, std.sync.Ordering.Acquire);
     if at == 0 { return () }
     let ls: u64 = lot_slot(lot, at - 1);
-    std.rt.mutex_lock_no_hint_at(ls + LS_LOCK, ls + LS_OWNER);
+    std.rt.mutex_lock_raw(ls + LS_LOCK);
     if std.rt.atomic_load_at<u64>(rec + SR_HEAP_SLOT, std.sync.Ordering.Acquire) != 0 {
         stack_timer_remove_at(ls, rt_load_u64(rec, SR_HEAP_IX));
         std.rt.atomic_store_at<u64>(rec + SR_HEAP_SLOT, 0, std.sync.Ordering.Relaxed)
     }
-    std.rt.mutex_unlock_at(ls + LS_LOCK, ls + LS_OWNER)
+    std.rt.mutex_unlock_raw(ls + LS_LOCK)
 }
 
 /// Removes the timer at place `i` of `ls`, whose lock the caller holds.
