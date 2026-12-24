@@ -476,8 +476,7 @@ priv const NET_TURNS: u64 = 1_048_576
 /// cancel reaches it. Standing in line ends as the wait at the socket would: `ECANCELED` when the scope is
 /// cancelled, `EAGAIN` once `end_ns` has passed. A task tries for the turn each time it wakes, before it
 /// gives up, so it never keeps a wake meant for the next one. The turn of a task that crashed is free.
-/// Callers hold an active `std.rt.enter_blocking` bracket, and pass the turn on with
-/// [[std.rt.mutex_unlock_raw]].
+/// Callers hold an active `std.rt.enter_blocking` bracket, and pass the turn on with [[net_turn_give]].
 priv fn net_turn_take(word: u64, end_ns: Option<u64>, began_ns: u64) fails { std.os.Errno } {
     let (_, won) = std.rt.atomic_cas_at<u32>(word, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, .Acquire, .Relaxed)
     if won { return }
@@ -496,18 +495,215 @@ priv fn net_turn_take(word: u64, end_ns: Option<u64>, began_ns: u64) fails { std
     }
 }
 
+/// The word of descriptor `raw`'s turn ([[NET_TURNS]]).
+priv fn net_turn_word(raw: i32) -> u64 fails { std.os.Errno } {
+    let turns = std.rt.map_table_once(std.rt.root_at(std.rt.ROOT_NET_TURNS), NET_TURNS * 4)
+    if turns == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+    turns + raw.to_u64() * 4
+}
+
+/// Takes the turn whose word is at `word` if it is free. If not, whoever has it is told to look for others.
+priv fn net_turn_try(word: u64) -> bool {
+    loop (was: u32 = std.sync.MUTEX_UNLOCKED) {
+        let free = was == std.sync.MUTEX_UNLOCKED
+        let next = if free { std.sync.MUTEX_LOCKED } else { std.sync.MUTEX_LOCKED_CONTENDED }
+        if was == std.sync.MUTEX_LOCKED_CONTENDED { break false }
+        let (seen, won) = std.rt.atomic_cas_at<u32>(word, was, next, .AcqRel, .Acquire)
+        if won { break was != std.sync.MUTEX_LOCKED }
+        continue(seen)
+    }
+}
+
+/// Gives up the turn at `word` to accept from `raw`, and has one task that wanted it look again, on a thread or not.
+priv fn net_turn_give(raw: i32, word: u64) {
+    if std.rt.atomic_swap_at<u32>(word, std.sync.MUTEX_UNLOCKED, .AcqRel) != std.sync.MUTEX_LOCKED_CONTENDED { return }
+    std.rt.wake_one_u32_raw(word)
+    std.rt.io_nudge(std.rt.io_entry(raw))
+}
+
 /// When the receive timeout of listener `raw` ends an `accept` that begins to wait now. The `accept` of
 /// macOS ignores that timeout (XNU sleeps in it without one), so there none applies.
 priv fn net_accept_end_ns(raw: i32, os: std.os.Os) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
     if os is .MacOs { .None } else { net_sock_timeout_end_ns(raw, NET_SO_RCVTIMEO)? }
 }
 
+/// How a socket call waits without its thread: [[NetWait.look]] before each try of a call that does not wait, and
+/// [[NetWait.wait]] after one that found nothing. The count it reads tells a change of the socket during the try from
+/// one before it.
+priv struct NetWait {
+    raw: i32,
+    write: bool,
+    /// Whether a cancel of the task's scope ends the wait.
+    scoped: bool = true,
+    /// When the socket's own time limit is over, `0` for never, once `asked`.
+    end_ns: u64 = 0,
+    asked: bool = false,
+    /// How long to wait before the next try where the host does not tell of everything a call would take, else `0`.
+    slice_ns: u64 = 0,
+    /// When a wait in a cancelled scope fails, `0` before there is one. One that the cancel ended fails at once.
+    late_ns: u64 = 0,
+    cut: bool = false,
+    entry: u64 = 0,
+    count: u32 = 0,
+    waited: bool = false,
+}
+
+@inline
+priv fn NetWait.look(mut w: NetWait) {
+    if w.entry == 0 { w.entry = std.rt.io_entry(w.raw) }
+    w.count = std.rt.io_count(w.entry, w.write)
+}
+
+/// Lets the next task that waits have a look, once the call that this one waited for is made.
+@inline
+priv fn net_wait_done(w: NetWait) { if w.waited { std.rt.io_pass(std.rt.io_entry(w.raw), w.write) } }
+
+/// Waits without the thread until the call may find something. `false`, and no time passed, where the task has to wait
+/// on it. Fails `EAGAIN` on a non-blocking socket and past the socket's own time limit, and `ECANCELED` as
+/// [[std.net_wait_slice_ns]] does.
+priv fn NetWait.wait(mut w: NetWait) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.rt.stack_can_wait() { return false }
+    let mode: u32 = std.rt.io_mode(w.entry)
+    let plain: u32 = if w.write { std.rt.IO_PLAIN << 1 } else { std.rt.IO_PLAIN }
+    let more: u32 = 0
+    if (mode & plain) != 0 {
+        if (mode & std.rt.IO_KIND_ASKED) == 0 && !w.write { more = std.rt.IO_KIND_ASKED | net_kind(w.raw) }
+    } else if !w.asked {
+        match net_fd_block_state(w.raw).0 {
+            .NonBlocking => fail std.os.Errno { code: std.os.EAGAIN }
+            .Unknown => return false
+            .Blocking => ()
+        }
+        w.asked = true
+        match net_sock_timeout_end_ns(w.raw, if w.write { NET_SO_SNDTIMEO } else { NET_SO_RCVTIMEO })? {
+            .Some(end_ns) => w.end_ns = end_ns
+            .None => more = plain
+        }
+        if !w.write && net_has_low_water(w.raw) { w.slice_ns = NET_WAIT_SLICE_MIN_NS; more = 0 }
+    }
+    if w.end_ns != 0 && std.rt.monotonic_ns() >= w.end_ns { fail std.os.Errno { code: std.os.EAGAIN } }
+    let end_ns = w.end_ns
+    if w.slice_ns != 0 {
+        let next = std.rt.monotonic_ns() + w.slice_ns
+        end_ns = if end_ns == 0 { next } else { std.num.min(end_ns, next) }
+        w.slice_ns = std.num.min(w.slice_ns * 2, NET_WAIT_SLICE_MAX_NS)
+    }
+    let state = if w.scoped { std.rt.cancel_scope_state() } else { std.rt.CANCEL_SCOPE_NONE }
+    let left_thread = if state == std.rt.CANCEL_SCOPE_LIVE {
+        w.cut = true
+        std.rt.io_wait_cancel(w.raw, w.write, w.count, end_ns)
+    } else if state == std.rt.CANCEL_SCOPE_CANCELLED {
+        let now = std.rt.monotonic_ns()
+        if w.late_ns == 0 { w.late_ns = now + NET_WAIT_SLICE_MIN_NS }
+        if w.cut || now >= w.late_ns { fail std.os.Errno { code: std.os.ECANCELED } }
+        std.rt.io_wait(w.raw, w.write, w.count, if end_ns == 0 { w.late_ns } else { std.num.min(end_ns, w.late_ns) })
+    } else {
+        std.rt.io_wait(w.raw, w.write, w.count, end_ns)
+    }
+    if !left_thread { return false }
+    if more != 0 { std.rt.io_mode_learn(std.rt.io_entry(w.raw), mode, more) }
+    w.waited = true
+    true
+}
+
+/// Whether [[NetWait]] may be of use to the calling task at all.
+@inline
+priv fn net_leaves_thread() -> bool { std.os.linux() && std.rt.stack_can_wait() }
+
+/// What `poll` says of `raw` right now, and `true` where it cannot tell.
+priv fn net_ready_now(raw: i32, events: i16) -> bool needs { std.os.Libc } {
+    if !std.os.linux() { return true }
+    let batch: std.os.PollBatch = std.os.poll_batch(raw, events)
+    let ready: i32 = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)? } catch { std.os.Errno { .. } => 1 }
+    ready != 0
+}
+
+/// Waits without the thread until `raw`, which is no socket, has something to read, for a `read` that would wait
+/// itself. Fails `EAGAIN` past the monotonic instant `end_ns`, if that is given. Does nothing where the task has to wait
+/// on its thread, in that call. Call [[net_wait_done]] after the `read`.
+priv fn net_wait_readable(raw: i32, scoped: bool, end_ns: u64 = 0) -> NetWait needs { std.os.Libc } fails { std.os.Errno } {
+    let w = NetWait { raw, write: false, scoped, end_ns }
+    if raw < 0 || !net_leaves_thread() { return w }
+    loop {
+        w.look()
+        if net_ready_now(raw, std.os.POLLIN) || !w.wait()? { break }
+    }
+    w
+}
+
+/// [[std.net_wait_then_accept]] for a task that waits without its thread. It has the turn only for as long as the `accept`
+/// takes. `None` where it has to wait on its thread.
+priv fn net_accept_off_thread(raw: i32, take: () -> Result<std.os.Fd, std.os.Errno>) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
+    if !net_leaves_thread() || raw < 0 || raw.to_u64() >= NET_TURNS { return .None }
+    let word = net_turn_word(raw)?
+    let w = NetWait { raw, write: false }
+    loop {
+        w.look()
+        if net_turn_try(word) {
+            defer net_turn_give(raw, word)
+            if net_ready_now(raw, std.os.POLLIN) {
+                defer net_wait_done(w)
+                return .Some(std.rt.mutex_unwind_raw(word) { take()? })
+            }
+        }
+        if !w.waited && !net_posix_is_listening(raw)? { return .None }
+        if !w.wait()? { return .None }
+    }
+}
+
+/// [[std.net_try_then_wait]] for a task that waits without its thread. `None` where it has to wait on it.
+priv fn net_try_off_thread<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64, attempt: i32 -> Result<T, std.os.Errno>) -> Option<T> needs { std.os.Libc } fails { std.os.Errno } {
+    let late_ns = if began_ns == 0 { 0 } else { began_ns + NET_WAIT_SLICE_MIN_NS }
+    let w = NetWait { raw: fd.raw, write: events == std.os.POLLOUT, late_ns }
+    loop {
+        w.look()
+        if w.write || !std.rt.io_is_dry(w.entry, w.count) {
+            match attempt(NET_MSG_DONTWAIT) {
+                .Ok(done) => { net_wait_done(w); return .Some(done) },
+                .Err(e) if e.code == std.os.EAGAIN => (),
+                .Err(e) => { net_wait_done(w); fail e },
+            }
+        }
+        if !w.wait()? { return .None }
+    }
+}
+
+/// Waits until the dial begun on `raw` ended, on the thread only where there is no other way.
+priv fn net_wait_connected(raw: i32, end_ns: Option<u64>) needs { std.os.Libc } fails { std.os.Errno } {
+    let w = NetWait { raw, write: true, asked: true, end_ns: end_ns ?? 0 }
+    loop {
+        w.look()
+        let left_thread = try { w.wait()? } catch {
+            std.os.Errno { code } => fail std.os.Errno { code: if code == std.os.EAGAIN { std.os.ETIMEDOUT } else { code } },
+        }
+        if !left_thread { break }
+        if net_ready_now(raw, std.os.POLLOUT) { return }
+    }
+    let tok = std.rt.enter_blocking(.Syscall)
+    defer std.rt.exit_blocking(tok)
+    if !net_poll_wait_sliced(raw, std.os.POLLOUT, end_ns, .Some(std.rt.monotonic_ns()))? { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+}
+
+/// One `recv` of [[std.sys.Net.Live]]'s `recv_upto`. The runtime learns when it took all there was.
+priv fn net_recv_noting(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64, flags: i32) -> Result<u64, std.os.Errno> needs { std.os.Libc } {
+    let e = std.rt.io_entry(fd.raw)
+    let count = std.rt.io_count(e, false)
+    let got: Result<u64, std.os.Errno> = try net_recv_upto_flags(fd, mut into, max_bytes, flags)
+    if got is .Ok(n) && n > 0 && n < max_bytes { std.rt.io_took_all(e, count) }
+    got
+}
+
 /// Runs `take`, which accepts a connection from `listener`, for a call that may have to wait for one.
 /// If the wait [[std.net_wait_is_sliced]], it happens in `poll` on the caller's turn ([[net_turn_take]]), so
-/// no other sliced `accept` gets the connection before `take` does. Otherwise, on a socket that does not
-/// listen, or on a descriptor without a turn, `take` goes straight to the kernel.
+/// no other sliced `accept` gets the connection before `take` does. A task that may leaves its thread instead
+/// ([[net_accept_off_thread]]). Otherwise, on a socket that does not listen, or on a descriptor without a
+/// turn, `take` goes straight to the kernel.
 priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, std.os.Errno>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    let raw = listener.borrow().raw_fd()
+    let raw = listener.raw
+    match net_accept_off_thread(raw, take)? {
+        .Some(fd) => return move fd,
+        .None => (),
+    }
     let (blk, bstate, _) = net_enter_blocking_fd_state(raw)
     let tok = net_token_or_none(blk)
     defer std.rt.exit_blocking(tok)
@@ -517,11 +713,9 @@ priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, 
             win_net_wait_ready_sliced(raw, 0, began_ns)?
         } else if raw.to_u64() < NET_TURNS && net_posix_is_listening(raw)? {
             let end_ns = net_accept_end_ns(raw, std.os.target())?
-            let turns = std.rt.map_table_once(std.rt.root_at(std.rt.ROOT_NET_TURNS), NET_TURNS * 4)
-            if turns == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
-            let word = turns + raw.to_u64() * 4
+            let word = net_turn_word(raw)?
             net_turn_take(word, end_ns, began_ns)?
-            defer std.rt.mutex_unlock_raw(word)
+            defer net_turn_give(raw, word)
             return std.rt.mutex_unwind_raw(word) {
                 if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? { fail std.os.Errno { code: std.os.EAGAIN } }
                 take()?
@@ -566,9 +760,12 @@ priv fn net_posix_is_eagain(code: i32) -> bool { code == std.os.EAGAIN }
 /// waits in the kernel under the blocking handoff and cannot be cancelled. A non-blocking socket fails
 /// `EAGAIN`.
 ///
+/// A task that may leaves its thread while it waits ([[net_try_off_thread]]).
+///
 /// `began_ns` is when an earlier part of the same call began to wait, or `0`: a cancel then ends a
 /// `send` although its peer keeps reading, which lets each single wait end in time.
 priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64, attempt: i32 -> Result<T, std.os.Errno>) -> T needs { std.os.Libc } fails { std.os.Errno } {
+    if net_leaves_thread() && net_try_off_thread(fd, events, began_ns, attempt)? is .Some(done) { return done }
     let now = if events == std.os.POLLOUT { NET_SEND_DONTWAIT } else { NET_MSG_DONTWAIT }
     let plain = match attempt(now) {
         .Ok(done) => return done,
@@ -577,7 +774,7 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
         .Err(e) if now != NET_MSG_DONTWAIT && (e.code == std.os.EPERM || e.code == std.os.EINVAL) => true,
         .Err(e) => fail e,
     }
-    let raw = fd.borrow().raw_fd()
+    let raw = fd.raw
     let (bstate, _) = net_fd_block_state(raw)
     if bstate is .NonBlocking {
         if plain { return attempt(0)? }
@@ -608,7 +805,8 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
 /// delivered: a cancelled task can take a waiting message and fill free buffer space, so a `send` may have
 /// written part of its bytes. In a scope that is already cancelled a call still waits up to 20 ms before it
 /// fails. Waits are checked in growing slices (an eighth of the time waited, 20 to 250 ms), so a call that
-/// has waited 2 s or more may notice a cancel up to 250 ms late. The descriptor stays open and blocking,
+/// has waited 2 s or more may notice a cancel up to 250 ms late. A task that waits without its thread notices at
+/// once. The descriptor stays open and blocking,
 /// and a `connect_fd` leaves its handshake under way.
 ///
 /// A cancel does not end an `accept` whose connection went to another process, to a task outside any
@@ -684,6 +882,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
             .Some(ts) => Option.Some(net_deadline_end_ns(ts)),
         };
         let should_enter: bool = std.os.timeout_ms(timeout) != 0i32;
+        if should_enter && net_leaves_thread() {
+            return try { provide { std.os.Libc } { net_connect_then_wait(addr) { raw => try net_wait_connected(raw, end_opt) }? } } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, addr.text()),
+            }
+        }
         let tok = if should_enter {
             std.rt.enter_blocking(std.rt.BlockKind.Syscall)
         } else {
@@ -713,9 +916,9 @@ pub layer std.sys.Net.Live: std.sys.Net {
     fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
         try {
             if std.os.target() is .Windows {
-                std.rt.win_net_set_nonblocking(fd.borrow().raw_fd(), if on { 1u32 } else { 0u32 })?
+                std.rt.win_net_set_nonblocking(fd.raw, if on { 1u32 } else { 0u32 })?
             } else {
-                provide { std.os.Libc } { std.os.fcntl_nonblocking(fd.borrow().raw_fd(), on)? }
+                provide { std.os.Libc } { std.os.fcntl_nonblocking(fd.raw, on)? }
             }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
@@ -746,7 +949,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 std.os.Errno { code } => fail std.sys.io_of(code, ""),
             }
         } else {
-            let raw = fd.borrow().raw_fd();
+            let raw = fd.raw;
             let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = if bytes.len > 0u64 { net_enter_blocking_fd_state(raw) } else { (Option.None, FdBlockState.Unknown, 0i32) };
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
@@ -788,7 +991,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 std.os.Errno { code } => fail std.sys.io_of(code, ""),
             }
         } else {
-            let raw = fd.borrow().raw_fd();
+            let raw = fd.raw;
             let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
@@ -826,7 +1029,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 }
             }
         } else {
-            let raw = fd.borrow().raw_fd();
+            let raw = fd.raw;
             let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = if has_data { net_enter_blocking_fd_state(raw) } else { (Option.None, FdBlockState.Unknown, 0i32) };
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
@@ -844,7 +1047,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
     fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
         let should_enter = len > 0u64 && offset <= std.sys.MAX_FILE_LEN && !(std.os.target() is .Wasm);
         if should_enter && net_wait_is_sliced() {
-            let (bstate, _) = net_fd_block_state(fd.borrow().raw_fd());
+            let (bstate, _) = net_fd_block_state(fd.raw);
             if bstate is .Blocking {
                 return Option.None
             }
@@ -866,10 +1069,12 @@ pub layer std.sys.Net.Live: std.sys.Net {
         if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 && net_wait_is_watched() {
             try {
                 provide { std.os.Libc } {
-                    match (try net_try_then_wait(fd, std.os.POLLIN, 0) { flags => try net_recv_upto_flags(fd, mut into, max_bytes, flags) }) {
+                    match (try net_try_then_wait(fd, std.os.POLLIN, 0) { flags => net_recv_noting(fd, mut into, max_bytes, flags) }) {
                         .Ok(n) => n,
                         .Err(e) if e.code == std.os.ENOTSOCK => {
-                            let raw = fd.borrow().raw_fd()
+                            let raw = fd.raw
+                            let wait = net_wait_readable(raw, true)?
+                            defer net_wait_done(wait)
                             let (blk, bstate, fl) = net_enter_blocking_fd_state(raw)
                             let tok = net_token_or_none(blk)
                             defer std.rt.exit_blocking(tok)
@@ -885,7 +1090,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 std.os.Errno { code } => fail std.sys.io_of(code, ""),
             }
         } else {
-            let raw = fd.borrow().raw_fd();
+            let raw = fd.raw;
             let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = if max_bytes > 0u64 { net_enter_blocking_fd_state(raw) } else { (Option.None, FdBlockState.Unknown, 0i32) };
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
@@ -949,7 +1154,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 std.os.Errno { code } => fail std.sys.io_of(code, ""),
             }
         } else {
-            let raw = fd.borrow().raw_fd();
+            let raw = fd.raw;
             let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = if bytes.len <= std.os.IO_MAX { net_enter_blocking_fd_state(raw) } else { (Option.None, FdBlockState.Unknown, 0i32) };
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
@@ -964,7 +1169,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 && net_wait_is_watched() {
+        if (std.os.target() is .Linux | .MacOs) && fd.raw >= 0i32 && net_wait_is_watched() {
             try {
                 provide { std.os.Libc } {
                     net_try_then_wait(fd, std.os.POLLIN, 0) { flags => try recv_from_into_flags(fd, mut into, max, flags) }?
@@ -973,7 +1178,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 std.os.Errno { code } => fail std.sys.io_of(code, ""),
             }
         } else {
-            let raw = fd.borrow().raw_fd();
+            let raw = fd.raw;
             let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
             let tok = net_token_or_none(blk);
             defer std.rt.exit_blocking(tok)
@@ -1008,7 +1213,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         if !is_multicast_v4(group) {
             fail std.sys.io_of(std.os.EINVAL, "")
         }
-        let raw: i32 = fd.borrow().raw_fd()
+        let raw: i32 = fd.raw
         if raw < 0 {
             fail std.sys.io_of(std.os.EBADF, "")
         }
@@ -1029,7 +1234,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 .Wasm => fail std.os.Errno { code: std.os.ENOSYS },
                 .MacOs | .Windows => fail std.os.Errno { code: std.os.ENOPROTOOPT },
                 .Linux => {
-                    if fd.borrow().raw_fd() < 0 {
+                    if fd.raw < 0 {
                         fail std.os.Errno { code: std.os.EBADF }
                     }
                     provide { std.os.Libc } {
@@ -1042,7 +1247,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
-        let raw = fd.borrow().raw_fd();
+        let raw = fd.raw;
         let (blk, bstate, _): (Option<std.rt.BlockToken>, FdBlockState, i32) = net_enter_blocking_fd_state(raw);
         let tok = net_token_or_none(blk);
         defer std.rt.exit_blocking(tok)

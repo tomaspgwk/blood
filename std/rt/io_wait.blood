@@ -166,6 +166,25 @@ pub fn io_pass(e: u64, write: bool) {
     let _ = stack_hook(POOL_HOOK_WAKE, e + io_side(write), 1, 0);
 }
 
+/// [[io_wait]] that also ends once the `u32` at `fired` is not `0`, for a job whose cancel node is linked
+/// ([[stack_cancel]]).
+@overflow(wrap)
+pub fn io_wait_fired(fd: i32, write: bool, count: u32, end_ns: u64, fired: u64) -> bool {
+    let rec: u64 = tls_get(TLS_STACK);
+    rt_store_u64(rec, SR_FIRED, fired);
+    let waited: bool = io_wait(fd, write, count, end_ns);
+    rt_store_u64(rec, SR_FIRED, 0);
+    waited
+}
+
+/// Has a job that waits to read `e` look again, or the next one that is about to wait, as if the host had said so.
+@overflow(wrap)
+pub fn io_nudge(e: u64) {
+    if e == 0 { return () }
+    let _ = std.rt.atomic_fetch_add_at<u32>(e, 1, std.sync.Ordering.SeqCst);
+    io_pass(e, false)
+}
+
 /// What is known of `e`, in [[IO_PLAIN]] and its siblings. [[io_mode_learn]] wants it back.
 @inline
 @overflow(wrap)

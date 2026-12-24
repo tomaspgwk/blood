@@ -1411,6 +1411,14 @@ priv fn cancel_stack_link(node_a: u64) -> Option<u64> {
     .Some(cancel_hub_addrs(hub_a).fired_a)
 }
 
+/// [[std.rt.io_wait]] that a cancel of the scope the job is in ends as well: [[std.rt.cancel_scope_state]] tells.
+pub fn std.rt.io_wait_cancel(fd: i32, write: bool, count: u32, end_ns: u64) -> bool {
+    let node_a = std.rt.stack_cancel_node()
+    if node_a == 0u64 || !std.rt.cancel_poll_trackable() { return false }
+    let fired_a = cancel_stack_link(node_a) ?? { return true }
+    std.rt.io_wait_fired(fd, write, count, end_ns, fired_a)
+}
+
 /// How long [[std.rt.park_cancel]] parks at a time inside an `@export` frame (20 ms, like [[std.sys.Poll.Live]]).
 priv const PARK_CANCEL_SLICE_NS: u64 = 20_000_000u64
 

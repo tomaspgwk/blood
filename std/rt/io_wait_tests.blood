@@ -1,0 +1,194 @@
+/// Jobs that wait for descriptors without a thread. In a build where no job may leave its thread the same programs
+/// run with blocked threads, and only what they answer is checked.
+namespace std.rt;
+
+priv fn io_nap(us: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: us.to_i64() * 1000 }) }
+
+/// A connected pair of TCP sockets, as raw numbers that a fork may take.
+priv fn tcp_pair() -> (i32, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let a = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?)
+    (a, std.os.into_raw(std.sys.Net.accept(l)?))
+}
+
+/// Reads until the peer closed, and answers how many bytes came, or `std.u64.MAX` after an error.
+priv fn drain(raw: i32) -> u64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let sum: u64 = 0
+    loop {
+        buf.clear()
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 4096)? } catch { _ => return std.u64.MAX }
+        if n == 0 { break sum }
+        sum = sum + n
+    }
+}
+
+/// Sends `bytes` in `times` pieces with a pause after each, then closes.
+priv fn feed(raw: i32, bytes: [u8], times: u64, pause_us: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    for _ in 0..times {
+        if pause_us != 0 { io_nap(pause_us) }
+        if !(try { std.sys.Net.send(fd, bytes)?; true } catch { _ => false }) { return false }
+    }
+    true
+}
+
+test "jobs that wait for sockets need no thread of their own" {
+    let jobs: u64 = 400
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let pairs: Vec<(i32, i32)> = Vec.with_capacity(jobs)
+        for _ in 0..jobs { pairs.push(tcp_pair()?) }
+        let waiting = std.sync.Atomic.new<u64>(0)
+        let moved = std.sync.Atomic.new<u64>(0)
+        let sum: u64 = scope {
+            let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(jobs)
+            for i in 0..jobs {
+                let raw = pairs[i].1
+                let t: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                    let _ = waiting.fetch_add(1, .AcqRel)
+                    let n = drain(raw)
+                    if tls_get(TLS_STACK) != 0 && stack_moved() { let _ = moved.fetch_add(1, .Relaxed) }
+                    n
+                }
+                all.push_linear(move t)
+            }
+            // Every reader waits before the first byte comes.
+            let feeder: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                while waiting.load(.Acquire) < jobs { io_nap(200) }
+                let ok = true
+                for i in 0..jobs { if !feed(pairs[i].0, b"xy", 1, 0) { ok = false } }
+                ok
+            }
+            let n: u64 = 0
+            for t in move all { n = n + t.join_ok() }
+            assert feeder.join_ok()
+            n
+        }
+        assert sum == jobs * 2
+        let left = moved.load(.Relaxed)
+        // Only a job that the joining thread ran itself keeps a thread.
+        assert left == 0 || left + 100 > jobs
+    }
+}
+
+test "each of many jobs that accept on one listener gets a connection" {
+    let jobs: u64 = 64
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        for round in 0..8u64 {
+            let got: u64 = scope {
+                let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(jobs)
+                for _ in 0..jobs {
+                    let t: std.tasks.Task<u64, std.tasks.NoError> = fork { drain(try { std.os.into_raw(std.sys.Net.accept(l)?) } catch { _ => -1 }) }
+                    all.push_linear(move t)
+                }
+                if round % 2 == 0 { io_nap(2000) }
+                let sent = std.tasks.par_map([0u64; 64], |_: u64| -> bool {
+                    let raw = try { std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?) } catch { _ => return false }
+                    feed(raw, b"abc", 1, 0)
+                })
+                for ok in sent { assert ok }
+                let n: u64 = 0
+                for t in move all { n = n + t.join_ok() }
+                n
+            }
+            assert got == jobs * 3
+        }
+    }
+}
+
+test "a reader sees the end that comes right after the last bytes" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let bad = std.tasks.par_map([0u64; 32], |_: u64| -> u64 {
+            for k in 0..60u64 {
+                let (a, b) = try { tcp_pair()? } catch { _ => return 1 }
+                let n: u64 = scope {
+                    let r: std.tasks.Task<u64, std.tasks.NoError> = fork { drain(b) }
+                    let w: std.tasks.Task<bool, std.tasks.NoError> = fork { feed(a, b"ab", 1 + k % 5, if k % 3 == 0 { 40 } else { 0 }) }
+                    let ok = w.join_ok()
+                    let n = r.join_ok()
+                    if ok { n } else { 0 }
+                }
+                if n != 2 * (1 + k % 5) { return 1 }
+            }
+            0
+        })
+        for b in bad { assert b == 0 }
+    }
+}
+
+test "both directions of one socket wait on their own" {
+    let bytes: u64 = 4_000_000
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (a, b) = tcp_pair()?
+        let block: Vec<u8> = Vec.filled(100_000, 7)
+        let echoed: u64 = scope {
+            let echo: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let fd = std.os.from_raw(b)
+                defer std.sys.Net.close_quiet(move fd)
+                let buf = std.bytes.Bytes.with_capacity(65_536)
+                loop {
+                    buf.clear()
+                    let n = try { std.sys.Net.recv_upto(fd, mut buf, 65_536)? } catch { _ => break false }
+                    if n == 0 { break true }
+                    if !(try { std.sys.Net.send(fd, buf.view_of())?; true } catch { _ => false }) { break false }
+                }
+            }
+            let near = std.os.from_raw(a)
+            defer std.sys.Net.close_quiet(move near)
+            let got: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                let buf = std.bytes.Bytes.with_capacity(65_536)
+                let sum: u64 = 0
+                while sum < bytes {
+                    buf.clear()
+                    let n = try { std.sys.Net.recv_upto(near, mut buf, 65_536)? } catch { _ => 0 }
+                    if n == 0 { break }
+                    sum = sum + n
+                }
+                sum
+            }
+            let sent: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok = true
+                for _ in 0..bytes / 100_000 { if !(try { std.sys.Net.send(near, block.view_of())?; true } catch { _ => false }) { ok = false } }
+                ok
+            }
+            assert sent.join_ok()
+            let n = got.join_ok()
+            let _ = try std.sys.Net.shutdown_write(near)
+            assert echo.join_ok()
+            n
+        }
+        assert echoed == bytes
+    }
+}
+
+test "a socket made non-blocking after a wait fails instead of waiting, and waits again once it blocks" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (a, b) = tcp_pair()?
+        let answers: (bool, bool, bool) = scope {
+            let w: std.tasks.Task<bool, std.tasks.NoError> = fork { feed(a, b"ab", 6, 3_000) }
+            let r: std.tasks.Task<(bool, bool, bool), std.tasks.NoError> = fork {
+                let fd = std.os.from_raw(b)
+                defer std.sys.Net.close_quiet(move fd)
+                let buf = std.bytes.Bytes.new()
+                let waited = true
+                for _ in 0..3u64 { if (try std.sys.Net.recv_upto(fd, mut buf, 2)) != .Ok(2) { waited = false } }
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let failed = try { let _ = std.sys.Net.recv_upto(fd, mut buf, 2)?; false } catch { e => e.kind == .WouldBlock }
+                let _ = try std.sys.Net.set_nonblocking(fd, false)
+                let again = (try std.sys.Net.recv_upto(fd, mut buf, 2)) == .Ok(2)
+                (waited, failed, again)
+            }
+            let out = r.join_ok()
+            let _ = w.join_ok()
+            out
+        }
+        assert answers == (true, true, true)
+    }
+}

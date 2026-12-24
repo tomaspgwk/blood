@@ -2362,7 +2362,16 @@ priv fn net_check_nonblocking_and_zero_entries() -> i32 needs { std.sys.Net } {
     }
 }
 
+/// Has the calling job wait on its thread, as it does below a C frame, and undoes that.
+@overflow(wrap)
+priv fn net_stay_on_thread(on: bool) {
+    let frames = std.rt.task_tls_read(std.rt.TLS_C_FRAMES)
+    std.rt.task_tls_write(std.rt.TLS_C_FRAMES, if on { frames + 1 } else { frames - 1 })
+}
+
 priv fn net_accept_nonblocking_waiter(listener_raw: i32, ready: std.sync.WaitFlag, slot_a: std.sync.Atomic<u64>, gen_a: std.sync.Atomic<u64>) -> i32 needs { std.sys.Net } {
+    net_stay_on_thread(true);
+    defer net_stay_on_thread(false)
     let listener: std.os.Fd = std.os.from_raw(listener_raw);
     defer std.sys.Net.close_quiet(move listener)
     defer {
@@ -2442,6 +2451,8 @@ priv fn net_blocking_recv_reader(s_raw: i32, slot_a: std.sync.Atomic<u64>, gen_a
             slot_a.store(0xFFFF_FFFF_FFFF_FFFFu64, std.sync.Ordering.Release)
         }
     }
+    net_stay_on_thread(true);
+    defer net_stay_on_thread(false)
     try {
         let rx: std.bytes.Bytes = std.bytes.Bytes.new();
         let b = net_probe_block_token();

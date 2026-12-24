@@ -1827,6 +1827,27 @@ priv fn std.tcp_connect_addr_at(addr: std.sys.SocketAddr, deadline_end_ns: Optio
     fd
 }
 
+/// [[std.tcp_connect_addr_at]] where `wait` waits until the dial begun on the socket it is given has ended.
+priv fn std.net_connect_then_wait(addr: std.sys.SocketAddr, wait: i32 -> Result<(), std.os.Errno>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: i32 = socket_for_family(addr.family(), std.os.SOCK_STREAM | std.os.SOCK_NONBLOCK)?
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
+    let failed: Option<i32> = try {
+        if !connect_start_nonblocking_sa(raw, sin, namelen, true)? {
+            wait(raw)?
+            check_so_error_raw(raw)?
+        }
+        std.os.fcntl_nonblocking(raw, false)?
+        std.os.stream_options(fd)?
+        .None
+    } catch { std.os.Errno { code } => .Some(code) }
+    if failed is .Some(code) {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code }
+    }
+    fd
+}
+
 /// Connects an existing IPv4 (`AF_INET`) or IPv6 (`AF_INET6`) socket `fd` (stream or datagram) to
 /// `addr`, leaving `fd` open on failure. Completes `EINTR` via `poll` / `WSAPoll` and `SO_ERROR`;
 /// on a non-blocking socket, an in-progress handshake fails `EINPROGRESS` (POSIX) or `EAGAIN`
@@ -2052,6 +2073,24 @@ priv fn get_option_raw(raw: i32, level: i32, name: i32) -> i32 needs { std.os.Li
         if std.os.settle(got)? is .Some(value) { break value } else { continue }
     }
 }
+
+/// [[std.rt.IO_TCP]] where it holds for `raw`, else `0`.
+@cold
+priv fn std.net_kind(raw: i32) -> u32 needs { std.os.Libc } {
+    if !std.os.linux() { return 0 }
+    let plain_tcp: bool = try {
+        get_option_raw(raw, std.os.SOL_SOCKET, NET_SO_PROTOCOL)? == std.os.IPPROTO_TCP && get_option_raw(raw, std.os.IPPROTO_TCP, NET_TCP_ULP)? == 0
+    } catch { std.os.Errno { .. } => false }
+    if plain_tcp { std.rt.IO_TCP } else { 0 }
+}
+/// Whether the host tells that socket `raw` can be read only once more than one byte is there (`SO_RCVLOWAT`).
+@cold
+priv fn std.net_has_low_water(raw: i32) -> bool needs { std.os.Libc } {
+    std.os.linux() && try { get_option_raw(raw, std.os.SOL_SOCKET, NET_SO_RCVLOWAT)? > 1 } catch { std.os.Errno { .. } => false }
+}
+priv const NET_SO_RCVLOWAT: i32 = 18
+priv const NET_SO_PROTOCOL: i32 = 38
+priv const NET_TCP_ULP: i32 = 31
 
 /// Sets (`nonblocking`) or clears `O_NONBLOCK` on `raw` through `fcntl` on POSIX or
 /// `ioctlsocket(FIONBIO)` on Windows, keeping every other flag.
