@@ -44,6 +44,7 @@ to the same CPUs (`taskset`, `run-cgroup.sh`).
 | 2 | Kept on x86-64 Linux for each wait of a task on a pool worker, except the waits in "Limits". Broken on other targets past `Tasks.carrier_limit()`: a task that waits holds an OS thread there, so further tasks queue. |
 | 3 | Kept where the pool covers its CPUs: the pool lets one more task run, and the host shares the CPUs. In a narrower pool on x86-64 Linux a computing task stands still for each task that waits for a CPU, and only for as long as one waits (`std/rt/turns.blood`). Not kept in a narrower pool on other targets, or when the program handles `SIGURG` itself. |
 | 4 | Kept |
+| Maps | `par_map`, `par_for`, `par_for_chunks_mut` and `par_map_dynamic` obey the same rules for each item, not only for each job: the jobs share the items (`std/rt/ranges.blood`), and when an item waits, another job continues with the rest. |
 | 6 | Kept. A task can wait at any call, so nothing infers or marks what may suspend. The compiler infers which scopes need no cancel state of their own (`compiler/check/conc/lone.blood`). |
 
 A rival still wins, or draws, in these cases (measured 2026-12-24 on a 24-CPU Ryzen AI 9 HX 370):
@@ -63,6 +64,18 @@ These waits hold their thread. They do not hold a CPU or a place in the pool, bu
 - a blocking system call, which includes socket and pipe IO
 - each wait below a C frame, for example in a callback that C calls
 
+An item of a `par_*` that waits for a contended `Mutex` also holds the items that its job claimed: about 1 us of
+them. After one blocking call of more than 50 us, a job of the same `par_*` calls another job before its next
+blocking call. Thus a `par_*` over slow requests takes the time of one request more than a `fork` for each.
+
+In these cases each job of a `par_*` keeps a fixed run of the items, and items of one run wait one after the other:
+
+- in the VM and with `Tasks.Deterministic`
+- in a function that C calls with trap recovery (`@export`)
+- with more than 4,294,967,295 items
+
+At most 16,384 items of one `par_*` wait at a time.
+
 ## Rules for code in the runtime and the compiler
 
 - A task can continue on a different thread after each wait. Do not keep the address or the value of a
@@ -74,6 +87,8 @@ These waits hold their thread. They do not hold a CPU or a place in the pool, bu
 - `std.rt` calls functions that only the compiler of this tree emits (`__blood_stack_switch`). The pinned seed
   compiler (`.github/release/seed.json`) cannot build this tree.
 - Code that reads or moves the bottom of a deque must close the lane of its thread first (`lane_shut`).
+- The jobs of a `par_*` call their code by address. The compiler does not see that this code runs on other threads.
+  The fork in the VM path (`par_map_fibers` and its siblings) makes it check the captures. Do not remove that path.
 - The turn signal can stop a thread at any instruction, also when it holds a lock, for up to `TURN_MAX_NS`. Its
   handler must not take a lock and must not allocate memory.
 - The compiler orders the fields of a struct as it likes. When the runtime writes a field by address, get the
