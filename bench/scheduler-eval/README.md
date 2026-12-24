@@ -3,7 +3,7 @@
 Eight workloads that load a task scheduler the way real programs do, written once per language
 with the same work and the same checksum: Blood under `std.tasks.PoolTasks`, Go, Rust (Rayon and
 Tokio, plus a `std::thread` flavor), and C with pthreads. The suite records where Blood's scheduler
-stands today, including the rows it loses and the row that never finishes.
+stands today, including the rows it loses.
 
 It is opt-in: the Blood package is not a workspace member, and no CI job runs it.
 
@@ -37,8 +37,6 @@ A missing toolchain drops its rows, the report says which, and the exit status i
 | `3` | Nothing is wrong, but something is missing: a run timed out, a toolchain is unavailable, or a width is unsupported |
 | `1` | A run printed a wrong digest or an invalid result, or crashed |
 | `2` | Usage error |
-
-Today the suite exits 3, because of the `w5` row described below.
 
 The Blood sources are copied to `--bin-dir` before building, so the compiler sees a standalone
 package and links the standard library it shipped with. `$BLOOD_DB` names the store for that
@@ -91,9 +89,8 @@ languages.
 50 ms late because every thread is running a hog reports 50 ms of lag and then catches up, so a
 scheduler cannot hide starvation by never starting the probe.
 
-`w5` reports `TIMEOUT` when the watchdog fires. Under `PoolTasks` with `W` equal to
-`Tasks.width()` that is the expected result today: slot 0 belongs to the calling thread, which
-is parked as the supervisor, so `W` shards and a client never all start. The program prints how
+`w5` reports `TIMEOUT` when the watchdog fires: `W` shards and a client never all start where a
+blocked task keeps its place in the scheduler. The program prints how
 many requests were served and exits with status 3. The runner prints a note under any row that
 ties up more threads than it has, from the row's shape alone: it never skips or special-cases a
 variant.
@@ -258,16 +255,16 @@ text too.
 ## Layout
 
 ```
-blood/   package `scheduler-eval`: main.blood, common.blood, w1..w8
+blood/   package `scheduler-eval`: main.blood, common.blood, w1..w16
 go/      module `scheduler-eval`
 rust/    cargo package; `rt` feature = tokio + rayon, without it only the std flavor compiles
-c/       common.h, common.c (channel and pool), w1..w8, main.c
+c/       common.h, common.c (channel and pool), w1..w16, main.c
 runner/         pure-Blood runner package (build, run, validate, parity, tables, JSON)
 run.sh          POSIX sh launcher (builds runner outside repo when stale, then execs)
 run-cgroup.sh   Linux cgroup v2 wrapper (zero Python)
 ```
 
-## Brownout workloads (`w9`–`w16`)
+## Brownout workloads (`w9` to `w16`)
 
 Direct-CLI saturation and failure-mode workloads implemented across Blood, Go, Rust (`rt` and
 `std`), and C with matching work and deterministic checksums. They are invoked directly against
