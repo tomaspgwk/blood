@@ -2586,11 +2586,274 @@ priv fn par_join_check(frame: ScopeFrame, started: ScopeCell, mask: u64) needs {
     task_box_check(cell_load(started, std.sync.Ordering.Acquire) == mask)
 }
 
-/// `f` over every item, results in `items` order, the items split into one run per thread
-/// (`Tasks.width()`), the calling thread running its share: one heap block (the result) and no
-/// other allocation. Each result is written straight into its slot, and a `Tasks` layer that drops
-/// or leaves any chunk unfinished frees initialized slots and the result block without running
-/// uninitialized `U` drops and traps instead of returning uninitialized memory.
+/// How many jobs of one `par_*` may wait at a time before the rest of its items waits as well: each keeps a stack.
+priv const PAR_MAX_WAITING: u64 = 16_384u64
+
+/// What the jobs of a [[par_map]], [[par_for]] or [[par_for_chunks_mut]] share, in the caller's frame. Each job walks
+/// items with `code(env)`, from the slot of [[std.rt.ranges_open]] that it was sent to. When an item has to wait, its
+/// job sends another one to go on in its place.
+@repr(C) @interior_mut
+priv struct ParHands {
+    frame: ScopeCell, live: ScopeCell, ranges: ScopeCell, count: ScopeCell, kept: ScopeCell, code: ScopeCell, env: ScopeCell,
+    /// Whether items make blocking calls that take long ([[std.rt.on_wait_push]]).
+    slow: ScopeCell,
+    _pad: [u64; 8],
+    /// A bit for each slot: a job was sent to it, that job came, nobody was sent to it, and the job that kept the
+    /// whole range did it all.
+    sent: ScopeCell, came: ScopeCell, free: ScopeCell, done: ScopeCell,
+    /// How many sent jobs did not end.
+    owed: ScopeCell,
+    _pin: std.Pinned,
+}
+priv const PAR_FRAME: u64 = 0u64
+priv const PAR_LIVE: u64 = 8u64
+priv const PAR_RANGES: u64 = 16u64
+priv const PAR_COUNT: u64 = 24u64
+priv const PAR_KEPT: u64 = 32u64
+priv const PAR_CODE: u64 = 40u64
+priv const PAR_ENV: u64 = 48u64
+priv const PAR_SLOW: u64 = 56u64
+priv const PAR_SENT: u64 = 128u64
+priv const PAR_CAME: u64 = 136u64
+priv const PAR_FREE: u64 = 144u64
+priv const PAR_DONE: u64 = 152u64
+priv const PAR_OWED: u64 = 160u64
+@repr(C) @interior_mut
+priv struct ParRanges { raw: [u64; 512], _pin: std.Pinned }
+/// A job's walk ([[std.rt.ranges_enter]]), and its [[std.rt.on_wait_push]] node if it has one (`waits`).
+@repr(C) @interior_mut
+priv struct ParWalk { words: [u64; 7], node: [u64; 6], slot: ScopeCell, waits: ScopeCell, _pin: std.Pinned }
+priv const PAR_WALK_NODE: u64 = std.rt.WALK_BYTES
+priv const PAR_WALK_SLOT: u64 = 104u64
+priv const PAR_WALK_WAITS: u64 = 112u64
+
+priv fn scope_frame_view_at(addr: u64) -> view ScopeFrame = @intrinsic("cell_load_at")
+priv fn scope_frame_addr(frame: ScopeFrame) -> u64 = @intrinsic("atomic_addr")
+priv fn par_ranges_addr(p: ParRanges) -> u64 = @intrinsic("atomic_addr")
+priv fn par_walk_addr(p: ParWalk) -> u64 = @intrinsic("atomic_addr")
+@inline(always)
+priv fn par_word(at: u64) -> u64 { std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Relaxed) }
+@inline(always)
+priv fn par_word_set(at: u64, v: u64) { std.rt.atomic_store_at<u64>(at, v, std.sync.Ordering.Relaxed) }
+
+/// Whether each job of a `par_*` over `n` items keeps to its own run of them, in order: under a trap recovery that
+/// counts what each finished, and where the schedule must not depend on time.
+priv fn par_keeps(n: u64) -> bool {
+    n > std.rt.RANGE_ITEMS_MAX || std.perf.steps() != 0u64
+        || std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 || std.rt.task_tls_read(std.rt.TLS_DET_SCHED) != 0u64
+}
+
+/// Over how many threads at most to run `n` items, `0` for on this one, in turn.
+priv fn par_runs(n: u64) -> u64 needs { Tasks } {
+    if n <= 1u64 { return 0u64 }
+    let w = Tasks.width()
+    // One thread is enough for items that wait to do so side by side.
+    if w <= 1u64 { return if par_keeps(n) { 0u64 } else { 1u64 } }
+    let cap_w = if w > PAR_MAX_RUNS { PAR_MAX_RUNS } else { w }
+    if n < cap_w { n } else { cap_w }
+}
+
+priv fn cell_zero() -> ScopeCell { ScopeCell { cell: 0u64 } }
+
+priv fn par_hands() -> ParHands {
+    ParHands {
+        frame: cell_zero(), live: cell_zero(), ranges: cell_zero(), count: cell_zero(), kept: cell_zero(), code: cell_zero(), env: cell_zero(),
+        slow: cell_zero(), _pad: [0u64; 8],
+        sent: cell_zero(), came: cell_zero(), free: cell_zero(), done: cell_zero(), owed: cell_zero(), _pin: std.Pinned {},
+    }
+}
+
+priv fn par_walk() -> ParWalk {
+    ParWalk { words: [0u64; 7], node: [0u64; 6], slot: cell_zero(), waits: cell_zero(), _pin: std.Pinned {} }
+}
+
+/// Has `code(env)` walk `0..n` on up to `runs` threads, and returns once every job ended. `false` if a layer returned
+/// while one was live ([[par_scope_exit_quiet]]).
+priv fn par_run(hands_at: u64, parent: CancelToken, n: u64, runs: u64, code: u64, env: u64) -> bool needs { Tasks } {
+    let ranges = ParRanges { raw: [0u64; 512], _pin: std.Pinned {} }
+    let ranges_at = par_ranges_addr(ranges)
+    let kept = par_keeps(n)
+    let frame = Tasks.scope_enter(parent, .None)
+    frame.on_exit = .Drain
+    par_word_set(hands_at + PAR_FRAME, scope_frame_addr(frame))
+    par_word_set(hands_at + PAR_LIVE, cell_addr(frame.live))
+    par_word_set(hands_at + PAR_RANGES, ranges_at)
+    par_word_set(hands_at + PAR_COUNT, runs)
+    par_word_set(hands_at + PAR_CODE, code)
+    par_word_set(hands_at + PAR_ENV, env)
+    if kept {
+        std.rt.ranges_split(ranges_at, runs, n)
+        par_word_set(hands_at + PAR_KEPT, 1u64)
+        par_send(hands_at, std.rt.par_worker_mask(runs))
+    } else {
+        std.rt.ranges_open(ranges_at, n)
+        par_word_set(hands_at + PAR_FREE, std.rt.par_worker_mask(runs) - 1u64)
+        par_send(hands_at, 1u64)
+    }
+    let quiet = par_scope_exit_quiet(frame)
+    let _ = std.u64.black_box(ranges_at)
+    quiet
+}
+
+/// Sends a job to each slot with a bit in `slots`.
+priv fn par_send(hands_at: u64, slots: u64) needs { Tasks } {
+    let _ = std.rt.atomic_fetch_add_at<u64>(hands_at + PAR_OWED, std.u64.popcount(slots), std.sync.Ordering.Relaxed)
+    let _ = std.rt.atomic_fetch_or_at<u64>(hands_at + PAR_SENT, slots, std.sync.Ordering.Relaxed)
+    loop (left: u64 = slots) {
+        if left == 0u64 { return }
+        let bit = left ^ (left & (left - 1u64))
+        task_forget(Tasks.fork(scope_frame_view_at(par_word(hands_at + PAR_FRAME)), || -> () {
+            // A layer may run a job twice; only once is it sent.
+            if par_bits_take(hands_at + PAR_SENT, bit, 1u64) == 0u64 { return }
+            par_word_set(par_who_at(hands_at, std.u64.trailing_zeros(bit)), task_tid())
+            let _ = std.rt.atomic_fetch_or_at<u64>(hands_at + PAR_CAME, bit, std.sync.Ordering.Release)
+            std.rt.job_call(par_word(hands_at + PAR_CODE), par_word(hands_at + PAR_ENV))
+        }))
+        continue(left ^ bit)
+    }
+}
+
+/// Begins the walk at `walk_at` of a job that came, which leaves with `code(env)` when it has to wait. Two more jobs
+/// come if there is work for them: what is over in microseconds is not worth waking every thread for.
+priv fn par_walk_begin(hands_at: u64, walk_at: u64, code: u64, env: u64) needs { Tasks } {
+    let slot = par_came(hands_at)
+    par_word_set(walk_at + PAR_WALK_SLOT, slot)
+    let ranges_at = par_word(hands_at + PAR_RANGES)
+    if par_word(hands_at + PAR_KEPT) != 0u64 { std.rt.ranges_keep(ranges_at, slot, walk_at); return }
+    std.rt.ranges_enter(slot, walk_at)
+    if par_word(hands_at + PAR_FREE) != 0u64 && std.rt.ranges_worth(ranges_at, par_word(hands_at + PAR_COUNT)) {
+        par_send(hands_at, par_bits_take(hands_at + PAR_FREE, std.u64.MAX, 2u64))
+    }
+    if std.rt.on_wait_push(walk_at + PAR_WALK_NODE, code, env, hands_at + PAR_SLOW) { par_word_set(walk_at + PAR_WALK_WAITS, 1u64) }
+}
+
+/// The word of slot `r` that names the stack its job came on.
+@inline(always)
+priv fn par_who_at(hands_at: u64, r: u64) -> u64 { par_word(hands_at + PAR_RANGES) + r * std.rt.RANGE_BYTES + std.rt.RANGE_SPARE }
+
+/// The slot of the job that just came on this stack: code called by its address takes no argument.
+priv fn par_came(hands_at: u64) -> u64 {
+    let me = task_tid()
+    loop (left: u64 = std.rt.atomic_load_at<u64>(hands_at + PAR_CAME, std.sync.Ordering.Acquire)) {
+        task_box_check(left != 0u64)
+        let r = std.u64.trailing_zeros(left)
+        if par_word(par_who_at(hands_at, r)) == me {
+            let _ = par_bits_take(hands_at + PAR_CAME, 1u64 << r, 1u64)
+            return r
+        }
+        continue(left & (left - 1u64))
+    }
+}
+
+/// Whether the walk at `walk_at` has items to do now.
+@inline(always)
+priv fn par_walk_more(hands_at: u64, walk_at: u64) -> bool needs { Tasks } {
+    par_word(walk_at) < par_word(walk_at + std.rt.WALK_END) || par_claim(hands_at, walk_at)
+}
+
+priv fn par_claim(hands_at: u64, walk_at: u64) -> bool needs { Tasks } {
+    let ranges_at = par_word(hands_at + PAR_RANGES)
+    let count = par_word(hands_at + PAR_COUNT)
+    if !std.rt.ranges_claim(ranges_at, count, walk_at) { return false }
+    let free = par_word(hands_at + PAR_FREE)
+    if free == 0u64 { return true }
+    let k = std.rt.ranges_wants(ranges_at, count, walk_at, std.u64.popcount(free))
+    if k == 0u64 { return true }
+    let got = par_bits_take(hands_at + PAR_FREE, std.u64.MAX, k)
+    if got != 0u64 {
+        std.rt.ranges_deal(ranges_at, walk_at, got, std.u64.popcount(got))
+        par_send(hands_at, got)
+    }
+    true
+}
+
+/// Clears up to `k` of the bits that are set both at `at` and in `mask`, and returns them.
+priv fn par_bits_take(at: u64, mask: u64, k: u64) -> u64 {
+    loop {
+        let bits = par_word(at)
+        let rest = bits & mask
+        for _ in 0..k { if rest != 0u64 { rest = rest & (rest - 1u64) } }
+        let got = (bits & mask) ^ rest
+        let (_, won) = std.rt.atomic_cas_at<u64>(at, bits, bits ^ got, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
+        if won { return got }
+    }
+}
+
+/// Sends another job in place of the one at `walk_at`, whose item has to wait, unless too many already do.
+@cold
+priv fn par_leave(hands_at: u64, walk_at: u64) needs { Tasks } {
+    if (par_word(par_word(hands_at + PAR_LIVE)) & POOL_LIVE_COUNT) >= PAR_MAX_WAITING { return }
+    let slot = std.rt.ranges_leave(par_word(hands_at + PAR_RANGES), par_word(hands_at + PAR_COUNT), walk_at)
+    if slot != std.rt.WALK_LEFT { par_send(hands_at, 1u64 << slot) }
+}
+
+priv fn par_walk_end(hands_at: u64, walk_at: u64) {
+    if par_word(walk_at + PAR_WALK_WAITS) != 0u64 { std.rt.on_wait_pop(walk_at + PAR_WALK_NODE) }
+    let slot = std.rt.ranges_slot(walk_at)
+    if slot != std.rt.WALK_LEFT { let _ = std.rt.atomic_fetch_or_at<u64>(hands_at + PAR_FREE, 1u64 << slot, std.sync.Ordering.Relaxed) }
+    if par_word(hands_at + PAR_KEPT) != 0u64 {
+        let _ = std.rt.atomic_fetch_or_at<u64>(hands_at + PAR_DONE, 1u64 << par_word(walk_at + PAR_WALK_SLOT), std.sync.Ordering.Release)
+    }
+    let _ = std.rt.atomic_fetch_sub_at<u64>(hands_at + PAR_OWED, 1u64, std.sync.Ordering.Release)
+    let _ = std.u64.black_box(walk_at)
+}
+
+/// [[par_map]] on the VM's fibers, which cannot call code by its address: a run of the items for each of `runs` jobs.
+/// Its forks also hold `f` to the rules of one everywhere: the jobs of [[par_run]] get what `f` captures as bare words.
+priv fn par_map_fibers<T: ?Discard, U>(parent: CancelToken, runs: u64, items: [T], f: |T| -> U from {}) -> Vec<U> needs { Tasks } {
+    let n = items.len()
+    let size = std.mem.size_of<U>()
+    let base = std.rt.buf_alloc_exact_buf_aligned(n, size, std.mem.align_of<U>(), 0u64)
+    let state = ParState { started: LineCell { c: ScopeCell { cell: 0u64 } }, done: LineCell { c: ScopeCell { cell: 0u64 } } }
+    let started_at = cell_addr(state.started.c)
+    let done_at = cell_addr(state.done.c)
+    let frame = Tasks.scope_enter(parent, .None)
+    frame.on_exit = .Drain
+    let dispatch = Tasks.token(frame)
+    for r in 0..runs {
+        let lo = par_split(n, runs, r)
+        let run = items[lo..par_split(n, runs, r + 1u64)]
+        let dst = base + lo * size
+        let bit = 1u64 << r
+        task_forget(Tasks.fork(frame, || -> () {
+            if !cell_claim_bit_at(started_at, bit) { return }
+            // Publish last: restoring context and unlinking the local hub still borrow the dispatch.
+            defer { let _ = cell_claim_bit_at(done_at, bit) }
+            let local = Tasks.scope_enter(dispatch, .None)
+            defer par_scope_exit(local)
+            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+            defer { let _ = Tasks.scope_context(.Some(displaced)) }
+            let sz = std.mem.size_of<U>()
+            for i in 0..run.len { std.rt.cell_store_at<U>(dst + i * sz, move f(run[i])) }
+        }))
+    }
+    par_scope_exit(frame)
+    let want = std.rt.par_worker_mask(runs)
+    let done_mask = cell_load(state.done.c, std.sync.Ordering.Acquire)
+    if done_mask != want {
+        let prev_started = cell_or(state.started.c, want & (done_mask ^ std.u64.MAX), std.sync.Ordering.AcqRel)
+        if prev_started == done_mask {
+            par_drop_runs<U>(base, n, runs, done_mask)
+            std.rt.buf_free_sized(base, n, size)
+        }
+        task_box_check(false)
+    }
+    Vec<U> { items: par_buf<U>(base, n, n) }
+}
+
+/// Drops the results of the runs with a bit in `done`.
+priv fn par_drop_runs<U>(base: u64, n: u64, runs: u64, done: u64) {
+    for r in 0..runs {
+        if (done & (1u64 << r)) == 0u64 { continue }
+        for idx in par_split(n, runs, r)..par_split(n, runs, r + 1u64) { par_drop_slot<U>(base + idx * std.mem.size_of<U>()) }
+    }
+}
+
+/// `f` over every item, results in `items` order, on as many threads as that is worth, up to `Tasks.width()`: one
+/// heap block (the result) and no other allocation. The threads share the items out as they go, and while one item
+/// waits another thread goes on with the rest (x86-64 Linux; elsewhere what it claimed waits behind it), so uneven
+/// items and ones that sleep need no thought. Each result is written straight into its slot, and a `Tasks` layer
+/// that drops or leaves any run unfinished traps instead of returning uninitialized memory.
 /// `f` runs on any thread at once, so it captures only what every thread may read and reaches
 /// only a `shareable` service: `std.tasks.Tasks` itself is one, so `f` may call a helper that
 /// parallelizes again and the nesting stays live (a waiting worker runs its own queued work,
@@ -2601,9 +2864,8 @@ priv fn par_join_check(frame: ScopeFrame, started: ScopeCell, mask: u64) needs {
 pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs { Tasks } {
     let n = items.len()
     let parent = Tasks.scope_context(.None)
-    // One width sample, never taken for <= 1 item or chunk: every parallel path sees `w >= 2`.
-    let w = if n <= 1u64 { 1u64 } else { Tasks.width() }
-    if w <= 1u64 {
+    let runs = par_runs(n)
+    if runs == 0u64 {
         let local = Tasks.scope_enter(parent, .None)
         defer par_scope_exit(local)
         let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
@@ -2612,8 +2874,7 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
         for i in 0..n { out.push(f(items[i])) }
         return out
     }
-    let cap_w = if w > PAR_MAX_RUNS { PAR_MAX_RUNS } else { w }
-    let runs = if n < cap_w { n } else { cap_w }
+    if std.perf.steps() != 0u64 { return par_map_fibers<T, U>(parent, runs, items, f) }
     let size = std.mem.size_of<U>()
     let base = std.rt.buf_alloc_exact_buf_aligned(n, size, std.mem.align_of<U>(), 0u64)
     let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
@@ -2637,8 +2898,8 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
                 for r in 0..runs {
                     let lo = par_split(n, runs, r)
                     let hi = par_split(n, runs, r + 1u64)
-                    let cnt = std.rt.atomic_load_at<u64>(inited_at + r * 8u64, std.sync.Ordering.Acquire)
-                    let end = if cnt < hi - lo { lo + cnt } else { hi }
+                    // One past the last item the run finished, `0` before the first.
+                    let end = std.num.min(std.rt.atomic_load_at<u64>(inited_at + r * 8u64, std.sync.Ordering.Acquire), hi)
                     for idx in lo..end {
                         let _dead: U = std.rt.cell_load_at<U>(b + idx * sz)
                     }
@@ -2648,33 +2909,32 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
         })
         if ccode != 0u64 { std.rt.unwind_cleanup_push(cleanup_at, ccode, if cpay == 0u64 { 0u64 } else { cenv }) }
     }
-    let state = ParState { started: LineCell { c: ScopeCell { cell: 0u64 } }, done: LineCell { c: ScopeCell { cell: 0u64 } } }
-    let started_at = cell_addr(state.started.c)
-    let done_at = cell_addr(state.done.c)
-    let frame = Tasks.scope_enter(parent, .None)
-    frame.on_exit = .Drain
-    let dispatch = Tasks.token(frame)
-    for r in 0..runs {
-        let lo = par_split(n, runs, r)
-        let run = items[lo..par_split(n, runs, r + 1u64)]
-        let dst = base + lo * size
-        let bit = 1u64 << r
-        task_forget(Tasks.fork(frame, || -> () {
-            if !cell_claim_bit_at(started_at, bit) { return }
-            // Publish last: restoring context and unlinking the local hub still borrow the dispatch.
-            defer { let _ = cell_claim_bit_at(done_at, bit) }
-            let local = Tasks.scope_enter(dispatch, .None)
-            defer par_scope_exit(local)
-            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-            defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            let sz = std.mem.size_of<U>()
-            for i in 0..run.len {
-                std.rt.cell_store_at<U>(dst + i * sz, move f(run[i]))
-                if inited_at != 0u64 { std.rt.atomic_store_at<u64>(inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release) }
+    let hands = par_hands()
+    let hands_at = cell_addr(hands.frame)
+    let (code, env, _) = job_parts(|| -> () {
+        let local = Tasks.scope_enter(Tasks.token(scope_frame_view_at(par_word(hands_at + PAR_FRAME))), .None)
+        defer par_scope_exit(local)
+        let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+        defer { let _ = Tasks.scope_context(.Some(displaced)) }
+        let walk = par_walk()
+        let walk_at = par_walk_addr(walk)
+        let (leave, leave_env, _) = job_parts(|| -> () { par_leave(hands_at, walk_at) })
+        par_walk_begin(hands_at, walk_at, leave, leave_env)
+        let sz = std.mem.size_of<U>()
+        let next_at = if inited_at == 0u64 { walk_at } else { inited_at + par_word(walk_at + PAR_WALK_SLOT) * 8u64 }
+        while par_walk_more(hands_at, walk_at) {
+            let i = par_word(walk_at)
+            loop {
+                std.rt.cell_store_at<U>(base + i * sz, move f(items[i]))
+                i = i + 1u64
+                std.rt.atomic_store_at<u64>(next_at, i, std.sync.Ordering.Release)
+                if i >= par_word(walk_at + std.rt.WALK_END) { break }
             }
-        }))
-    }
-    let quiet = par_scope_exit_quiet(frame)
+            par_word_set(walk_at, i)
+        }
+        par_walk_end(hands_at, walk_at)
+    })
+    let quiet = par_run(hands_at, parent, n, runs, code, env)
     if !quiet {
         if tracked {
             cell_store(base_cell, 0u64, std.sync.Ordering.Release)
@@ -2685,23 +2945,18 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
         }
         task_box_check(false)
     }
-    let want = std.rt.par_worker_mask(runs)
-    let done_mask = cell_load(state.done.c, std.sync.Ordering.Acquire)
-    if done_mask != want {
-        let missing = want & (done_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
-        let prev_started = cell_or(state.started.c, missing, std.sync.Ordering.AcqRel)
-        if prev_started == done_mask {
+    let owed = cell_load(hands.owed, std.sync.Ordering.Acquire)
+    if owed != 0u64 {
+        // A layer dropped jobs. Those that still come do nothing now, so with none under way the results of the others
+        // are there to drop. Jobs that share their items leave them: nothing recovers from the trap then.
+        let missing = cell_swap(hands.sent, 0u64, std.sync.Ordering.AcqRel)
+        let done_mask = cell_load(hands.done, std.sync.Ordering.Acquire)
+        if cell_load(hands.kept, std.sync.Ordering.Relaxed) != 0u64 && std.u64.popcount(missing) == owed {
             if tracked {
                 cell_store(base_cell, 0u64, std.sync.Ordering.Release)
                 std.rt.unwind_cleanup_pop(cleanup_at)
             }
-            for r in 0..runs {
-                if (done_mask & (1u64 << r)) != 0u64 {
-                    for idx in par_split(n, runs, r)..par_split(n, runs, r + 1u64) {
-                        par_drop_slot<U>(base + idx * size)
-                    }
-                }
-            }
+            par_drop_runs<U>(base, n, runs, done_mask)
             std.rt.buf_free_sized(base, n, size)
         }
         if tracked {
@@ -2718,27 +2973,13 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
         let _ = std.u64.black_box(base_cell_at)
         let _ = std.u64.black_box(inited_at)
     }
+    let _ = std.u64.black_box(hands_at)
     Vec<U> { items: par_buf<U>(base, n, n) }
 }
 
-/// [[par_map]] without a result block. Visits every item even under cancellation; a custom
-/// `Tasks` layer that drops a run, or returns from `scope_exit` before every worker retired, traps
-/// instead of returning early ([[par_join_check]]).
-pub fn par_for<T>(items: [T], f: |T| -> () from {}) needs { Tasks } {
+/// [[par_map_fibers]] without results.
+priv fn par_for_fibers<T>(parent: CancelToken, runs: u64, items: [T], f: |T| -> () from {}) needs { Tasks } {
     let n = items.len()
-    let parent = Tasks.scope_context(.None)
-    // One width sample, never taken for <= 1 item or chunk: every parallel path sees `w >= 2`.
-    let w = if n <= 1u64 { 1u64 } else { Tasks.width() }
-    if w <= 1u64 {
-        let local = Tasks.scope_enter(parent, .None)
-        defer par_scope_exit(local)
-        let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-        defer { let _ = Tasks.scope_context(.Some(displaced)) }
-        for i in 0..n { f(items[i]) }
-        return
-    }
-    let cap_w = if w > PAR_MAX_RUNS { PAR_MAX_RUNS } else { w }
-    let runs = if n < cap_w { n } else { cap_w }
     let started = ScopeCell { cell: 0u64 }
     let started_at = cell_addr(started)
     let frame = Tasks.scope_enter(parent, .None)
@@ -2757,6 +2998,49 @@ pub fn par_for<T>(items: [T], f: |T| -> () from {}) needs { Tasks } {
         }))
     }
     par_join_check(frame, started, std.rt.par_worker_mask(runs))
+}
+
+/// [[par_map]] without a result block. Visits every item even under cancellation; a custom
+/// `Tasks` layer that drops a run, or returns from `scope_exit` before every worker retired, traps
+/// instead of returning early.
+pub fn par_for<T>(items: [T], f: |T| -> () from {}) needs { Tasks } {
+    let n = items.len()
+    let parent = Tasks.scope_context(.None)
+    let runs = par_runs(n)
+    if runs == 0u64 {
+        let local = Tasks.scope_enter(parent, .None)
+        defer par_scope_exit(local)
+        let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+        defer { let _ = Tasks.scope_context(.Some(displaced)) }
+        for i in 0..n { f(items[i]) }
+        return
+    }
+    if std.perf.steps() != 0u64 { par_for_fibers<T>(parent, runs, items, f); return }
+    let hands = par_hands()
+    let hands_at = cell_addr(hands.frame)
+    let (code, env, _) = job_parts(|| -> () {
+        let local = Tasks.scope_enter(Tasks.token(scope_frame_view_at(par_word(hands_at + PAR_FRAME))), .None)
+        defer par_scope_exit(local)
+        let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+        defer { let _ = Tasks.scope_context(.Some(displaced)) }
+        let walk = par_walk()
+        let walk_at = par_walk_addr(walk)
+        let (leave, leave_env, _) = job_parts(|| -> () { par_leave(hands_at, walk_at) })
+        par_walk_begin(hands_at, walk_at, leave, leave_env)
+        while par_walk_more(hands_at, walk_at) {
+            let i = par_word(walk_at)
+            loop {
+                f(items[i])
+                i = i + 1u64
+                par_word_set(walk_at, i)
+                if i >= par_word(walk_at + std.rt.WALK_END) { break }
+            }
+        }
+        par_walk_end(hands_at, walk_at)
+    })
+    let quiet = par_run(hands_at, parent, n, runs, code, env)
+    task_box_check(quiet && cell_load(hands.owed, std.sync.Ordering.Acquire) == 0u64)
+    let _ = std.u64.black_box(hands_at)
 }
 
 /// Runs `f(i)` exactly once for every worker index `i` in `0..workers`, split into
@@ -2970,7 +3254,7 @@ pub fn std.rt.slice_elem_swap_at<T: std.Portable + std.Storable>(pin_addr: u64, 
 
 /// Splits `items` into provably disjoint contiguous mutable sub-slices of `chunk_len` elements
 /// (the last chunk shorter when `items.len` is not a multiple) and runs `f(chunk_idx, mut chunk)`
-/// in parallel across `Tasks` workers using dynamic atomic work-stealing over chunks.
+/// in parallel across `Tasks` workers, which share the chunks out as [[par_map]] does its items.
 /// Every chunk is visited once, even when the parent is cancelled; a custom `Tasks` layer that
 /// drops a worker or returns before every worker ends traps instead of leaving chunks unvisited.
 /// Traps `requires_violation` when `chunk_len == 0`; does nothing when `items.len == 0`.
@@ -2980,9 +3264,8 @@ pub fn par_for_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u
     let parent = Tasks.scope_context(.None)
     if n == 0u64 { return }
     let num_chunks = (n - 1u64) / chunk_len + 1u64
-    // One width sample, never taken for <= 1 item or chunk: every parallel path sees `w >= 2`.
-    let w = if num_chunks <= 1u64 { 1u64 } else { Tasks.width() }
-    if w <= 1u64 {
+    let runs = par_runs(num_chunks)
+    if runs == 0u64 {
         let local = Tasks.scope_enter(parent, .None)
         defer par_scope_exit(local)
         let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
@@ -2994,10 +3277,39 @@ pub fn par_for_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u
         }
         return
     }
-    let cap_w = if w > PAR_MAX_RUNS { PAR_MAX_RUNS } else { w }
-    let workers = if num_chunks < cap_w { num_chunks } else { cap_w }
     let whole = std.rt.SlicePin<T> { slice: items }
-    let whole_addr = std.rt.slice_pin_addr<T>(whole)
+    let whole_at = std.rt.slice_pin_addr<T>(whole)
+    if std.perf.steps() != 0u64 { par_chunks_fibers<T>(parent, runs, whole_at, chunk_len, num_chunks, f); return }
+    let hands = par_hands()
+    let hands_at = cell_addr(hands.frame)
+    let (code, env, _) = job_parts(|| -> () {
+        let local = Tasks.scope_enter(Tasks.token(scope_frame_view_at(par_word(hands_at + PAR_FRAME))), .None)
+        defer par_scope_exit(local)
+        let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+        defer { let _ = Tasks.scope_context(.Some(displaced)) }
+        let walk = par_walk()
+        let walk_at = par_walk_addr(walk)
+        let (leave, leave_env, _) = job_parts(|| -> () { par_leave(hands_at, walk_at) })
+        par_walk_begin(hands_at, walk_at, leave, leave_env)
+        while par_walk_more(hands_at, walk_at) {
+            let i = par_word(walk_at)
+            let lo = i * chunk_len
+            let all: [T] = std.rt.cell_load_at<[T]>(whole_at)
+            let sub = std.rt.SlicePin<T> { slice: all[lo..lo + std.num.min(all.len - lo, chunk_len)] }
+            let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+            f(i, mut chunk)
+            par_word_set(walk_at, i + 1u64)
+        }
+        par_walk_end(hands_at, walk_at)
+    })
+    let quiet = par_run(hands_at, parent, num_chunks, runs, code, env)
+    task_box_check(quiet && cell_load(hands.owed, std.sync.Ordering.Acquire) == 0u64)
+    let _ = std.u64.black_box(hands_at)
+    let _ = whole.slice.len
+}
+
+/// [[par_for_chunks_mut]] on the VM's fibers ([[par_map_fibers]]).
+priv fn par_chunks_fibers<T: std.Portable>(parent: CancelToken, runs: u64, whole_at: u64, chunk_len: u64, num_chunks: u64, f: |u64, mut [T]| -> () from {}) needs { Tasks } {
     let next = ScopeCell { cell: 0u64 }
     let next_addr = cell_addr(next)
     let started = ScopeCell { cell: 0u64 }
@@ -3005,7 +3317,7 @@ pub fn par_for_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u
     let frame = Tasks.scope_enter(parent, .None)
     frame.on_exit = .Drain
     let dispatch = Tasks.token(frame)
-    for r in 0..workers {
+    for r in 0..runs {
         let bit = 1u64 << r
         task_forget(Tasks.fork(frame, || -> () {
             if !cell_claim_bit_at(started_at, bit) { return }
@@ -3017,17 +3329,14 @@ pub fn par_for_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u
                 let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
                 if chunk_idx >= num_chunks { break }
                 let lo = chunk_idx * chunk_len
-                let rem = n - lo
-                let step = if rem < chunk_len { rem } else { chunk_len }
-                let base_slice: [T] = std.rt.cell_load_at<[T]>(whole_addr)
-                let sub = std.rt.SlicePin<T> { slice: base_slice[lo..lo + step] }
+                let all: [T] = std.rt.cell_load_at<[T]>(whole_at)
+                let sub = std.rt.SlicePin<T> { slice: all[lo..lo + std.num.min(all.len - lo, chunk_len)] }
                 let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
                 f(chunk_idx, mut chunk)
             }
         }))
     }
-    par_join_check(frame, started, std.rt.par_worker_mask(workers))
-    let _ = whole.slice.len
+    par_join_check(frame, started, std.rt.par_worker_mask(runs))
     let _ = cell_load(next, std.sync.Ordering.Relaxed)
 }
 
@@ -3042,11 +3351,13 @@ priv fn par_map_dynamic_lockout(next: ScopeCell, done_count: ScopeCell, pending:
     live == 0u64 && claimed == got
 }
 
-/// Work-stealing `par_map` over `chunk_len`-sized tiles using a shared atomic tile counter so
-/// heterogeneous cores can share work. Total even when the parent is cancelled;
+/// [[par_map]], with `chunk_len` for where that cannot size its claims by the clock: under a trap recovery and on the
+/// VM the threads claim tiles of so many items from a shared counter. Total even when the parent is cancelled;
 /// traps cleanly without exposing uninitialized `U` slots if a custom
 /// `Tasks` layer drops work.
 pub fn par_map_dynamic<T: std.Shareable, U: std.Portable>(items: [T], chunk_len: u64, f: |T| -> U from {}) -> Vec<U> needs { Tasks } {
+    par_check_chunk_len(chunk_len > 0u64)
+    if items.len() > chunk_len && !par_keeps(items.len()) { return par_map<T, U>(items, f) }
     par_tiles<T, U>(items, chunk_len, f)
 }
 

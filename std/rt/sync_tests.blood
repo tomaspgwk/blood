@@ -1890,23 +1890,26 @@ test "A16-P0-1: slot-0 PoolRunFrame trap unwind frees spilled env, wakes nested 
     assert std.sync.Atomic.into_inner<u32>(move foreign_done) == 48u32
 
     // 4. Run a spilled packet through pool_fork -> pool_run on slot 0. Submit
-    // one run per slot; every thief holds its first run until the owner enters.
-    // Otherwise a fast pool can steal all the probes before the first join.
+    // one job per slot; every thief holds its first job until the owner enters.
+    // Otherwise a fast pool can steal all the probes before the owner drains.
     let saw_s0_spilled = std.sync.Atomic.new<u32>(0u32)
     let saw_fg_spilled = std.sync.Atomic.new<u32>(0u32)
     let (a0, a1, a2, a3, a4, a5): (u64, u64, u64, u64, u64, u64) = (1u64, 2u64, 3u64, 4u64, 5u64, 6u64)
     let gate = std.sync.WaitFlag.new()
-    let probes = wave_items(pool_width())
-    let sums = provide { std.tasks.PoolTasks } {
-        std.tasks.par_map(probes.view_of(), |_i: u64| -> u64 {
-            if pool_tid() == s0_real_tid { gate.notify_all() }
-            while !gate.is_set() { pool_yield() }
-            a16_spilled_live_probe(s0_real_tid, a0, a1, a2, a3, a4, a5, saw_s0_spilled)
+    let sums = std.sync.Atomic.new<u64>(0u64)
+    let probes = pool_width()
+    provide { std.tasks.PoolTasks } {
+        std.tasks.parallel_for(probes + 1u64, |i: u64| -> () {
+            // The owner runs the first itself, without a packet.
+            if i != 0u64 {
+                if pool_tid() == s0_real_tid { gate.notify_all() }
+                while !gate.is_set() { pool_yield() }
+                let _ = sums.fetch_add(a16_spilled_live_probe(s0_real_tid, a0, a1, a2, a3, a4, a5, saw_s0_spilled), .AcqRel)
+            }
         })
     }
     gate.close()
-    assert sums.len() == probes.len()
-    for sum in sums { assert sum == 21 }
+    assert std.sync.Atomic.into_inner<u64>(move sums) == probes * 21u64
     provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
         scope {
             let fb = fork { a16_foreign_spilled_probe(a0, a1, a2, a3, a4, a5, saw_fg_spilled) }
@@ -2066,7 +2069,6 @@ fn stolen_borrow(rows: [u64], state: u64, stop: u64, jump: u64) needs { std.task
 
 fn lend_to_thief(state: u64, stop: u64, jump: u64) needs { std.tasks.Tasks } {
     let rows: Vec<u64> = [1, 2, 3, 4, 5, 6]
-    let jobs: [u64] = [0, 1]
     let dq = page_deque_at(pool_at(0u64), 1)
     let depth = rt_load_u64(dq, DQ_HELP)
     // Slot 1 can pop its own newest job but cannot steal back from slot 0.
@@ -2075,8 +2077,8 @@ fn lend_to_thief(state: u64, stop: u64, jump: u64) needs { std.tasks.Tasks } {
     tls_set(TLS_FLAGS, flags | CACHE_GUARD_ON | CACHE_NOCACHE_ON)
     recovery_put(state, 1)
     recovery_await(state, 2)
-    std.tasks.par_for(jobs, |job: u64| -> () {
-        if job == 1 {
+    std.tasks.parallel_for(2, |job: u64| -> () {
+        if job == 0 {
             recovery_put(state, 3)
             recovery_await(state, 4)
         } else { stolen_borrow(rows.view_of(), state, stop, jump) }
@@ -2292,7 +2294,7 @@ test "forced recovery wakes a registered nested OffPoolTasks cancel waiter befor
     assert recovery_race_status(.Trap(.Park))? == 0
 }
 
-test "forced recovery drains nested map borrowers before retiring a stolen par_for packet" {
+test "forced recovery drains nested map borrowers before retiring a stolen parallel_for packet" {
     assert recovery_race_status(.Trap(.Steal))? == 0
 }
 

@@ -1,0 +1,277 @@
+/// The items of a `par_*`, as ranges that its jobs share.
+///
+/// Each job has a slot, with the items of its range that nobody claimed yet in one word, so whoever wins a
+/// compare-exchange on it has them. A job claims from its own slot about [[RANGE_STEP_NS]] of items at a time, and
+/// when that is empty it takes half of what another slot holds, if that is worth the trouble; if nothing is, it ends.
+/// The first job begins with all, and deals out what it has as soon as it can tell how long the items take. When an
+/// item has to wait, its job puts back what it claimed and did not begin ([[ranges_leave]]), and another goes on.
+///
+/// A slot belongs to one job at a time: only that job claims from its front or fills it, and the others cut off its
+/// end. It ends only with its slot empty.
+namespace std.rt;
+
+/// One slot: the unclaimed items (`first | end << 32`), both ends again for a range that is not shared, and how many
+/// ns [[RANGE_COST_ITEMS]] of the items take (`0`: nobody knows). The caller may use the words from [[RANGE_SPARE]] on.
+/// No two share a cache line: each job writes to its own once every [[RANGE_STEP_NS]].
+pub const RANGE_BYTES: u64 = 64
+pub const RANGE_SPARE: u64 = 32
+priv const RG_KEPT: u64 = 8
+priv const RG_COST: u64 = 24
+priv const RANGE_COST_ITEMS: u64 = 64
+/// The most items the word of a slot can name.
+pub const RANGE_ITEMS_MAX: u64 = 0xFFFF_FFFF
+/// How long the items of one claim should take: many times what the claim costs, and short enough that nobody
+/// misses the ones that are claimed and not begun, even if they take much longer than those before.
+priv const RANGE_STEP_NS: u64 = 1_000
+priv const RANGE_STEP_MAX: u64 = 4_096
+/// How much work is worth taking from another job, and worth one more job.
+priv const RANGE_WORTH_NS: u64 = 3_000
+priv const RANGE_JOB_NS: u64 = 4_000
+/// How long a job counts before it tells how long the items take: longer than the misses of its first ones.
+priv const RANGE_SURE_NS: u64 = 2_000
+
+/// A job's walk, in its frame: the item it is at, the end of its claim, its slot (or [[WALK_LEFT]]), the size of its
+/// last claim and when that began, and how many items it did in how long since it last told.
+pub const WALK_NEXT: u64 = 0
+pub const WALK_END: u64 = 8
+priv const WK_SLOT: u64 = 16
+priv const WK_STEP: u64 = 24
+priv const WK_SINCE: u64 = 32
+priv const WK_ITEMS: u64 = 40
+priv const WK_NS: u64 = 48
+pub const WALK_BYTES: u64 = 56
+/// The slot of a job whose place another one took.
+pub const WALK_LEFT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Splits `0..n` over the slots `0..count` at `at` for [[ranges_keep]].
+@overflow(wrap)
+pub fn ranges_split(at: u64, count: u64, n: u64) {
+    let each: u64 = n / count;
+    let more: u64 = n % count;
+    let lo: u64 = 0;
+    for r: u64 in 0..count {
+        let hi: u64 = lo + each + (if r < more { 1 } else { 0 });
+        rt_store_u64(at, r * RANGE_BYTES + RG_KEPT, lo);
+        rt_store_u64(at, r * RANGE_BYTES + RG_KEPT + 8, hi);
+        lo = hi
+    }
+}
+
+/// All of range `r` for the walk at `walk`, which keeps it to itself: for schedules that must not depend on time.
+@overflow(wrap)
+pub fn ranges_keep(at: u64, r: u64, walk: u64) {
+    rt_store_u64(walk, WALK_NEXT, rt_load_u64(at, r * RANGE_BYTES + RG_KEPT));
+    rt_store_u64(walk, WALK_END, rt_load_u64(at, r * RANGE_BYTES + RG_KEPT + 8));
+    rt_store_u64(walk, WK_SLOT, WALK_LEFT)
+}
+
+/// Puts `0..n` in slot `0`, for the first job. The slots at `at` were all zero.
+@inline
+pub fn ranges_open(at: u64, n: u64) { rt_store_u64(at, 0, n << 32) }
+
+/// Begins the walk at `walk` in slot `r`.
+@inline
+pub fn ranges_enter(r: u64, walk: u64) {
+    rt_store_u64(walk, WALK_NEXT, 0);
+    rt_store_u64(walk, WALK_END, 0);
+    rt_store_u64(walk, WK_SLOT, r);
+    rt_store_u64(walk, WK_STEP, 0);
+    rt_store_u64(walk, WK_ITEMS, 0);
+    rt_store_u64(walk, WK_NS, 0)
+}
+
+/// The slot of the walk at `walk`, or [[WALK_LEFT]].
+@inline(always)
+pub fn ranges_slot(walk: u64) -> u64 { rt_load_u64(walk, WK_SLOT) }
+
+/// Whether one more job would find something to do in the `count` slots.
+@overflow(wrap)
+pub fn ranges_worth(at: u64, count: u64) -> bool {
+    for r: u64 in 0..count {
+        if range_big(range_word(at + r * RANGE_BYTES), range_word(at + r * RANGE_BYTES + RG_COST)) { return true }
+    }
+    false
+}
+
+/// Claims the next items for the walk at `walk`, from its slot or from another of the `count`. `false` once there
+/// is nothing for it, or another job took its place.
+@overflow(wrap)
+pub fn ranges_claim(at: u64, count: u64, walk: u64) -> bool {
+    let slot: u64 = ranges_slot(walk);
+    if slot == WALK_LEFT { return false }
+    let mine: u64 = at + slot * RANGE_BYTES;
+    let now: u64 = std.rt.monotonic_ns();
+    let took: u64 = rt_load_u64(walk, WK_STEP);
+    let step: u64 = 1;
+    if took != 0 {
+        let spent: u64 = now - rt_load_u64(walk, WK_SINCE);
+        range_count(mine, walk, took, spent);
+        // Eight times as many at most, so that a few quick items do not hide a slow one.
+        step = if took * 8 < RANGE_STEP_MAX { took * 8 } else { RANGE_STEP_MAX };
+        if spent * step > took * RANGE_STEP_NS {
+            step = took * RANGE_STEP_NS / spent;
+            if step == 0 { step = 1 }
+        }
+    }
+    loop {
+        let v: u64 = range_word(mine);
+        let len: u64 = range_len(v);
+        if len == 0 { break }
+        let k: u64 = if step < len { step } else { len };
+        if range_swap(mine, v, v + k) { range_begin(walk, v & RANGE_ITEMS_MAX, k, now); return true }
+        // To count the time in a contended slot would make the items look slow and the claims small, which contends
+        // even more.
+        now = std.rt.monotonic_ns()
+    }
+    range_steal(at, count, walk)
+}
+
+/// For how many of `most` more jobs the slot of the walk at `walk` has work: its part of them, going by what the
+/// `count` slots hold. `0` while nobody knows how long the items take.
+@overflow(wrap)
+pub fn ranges_wants(at: u64, count: u64, walk: u64, most: u64) -> u64 {
+    let mine: u64 = at + ranges_slot(walk) * RANGE_BYTES;
+    let cost: u64 = range_word(mine + RG_COST);
+    let v: u64 = range_word(mine);
+    if cost == 0 || !range_big(v, cost) { return 0 }
+    let len: u64 = range_len(v);
+    let all: u64 = 0;
+    for r: u64 in 0..count { all = all + range_len(range_word(at + r * RANGE_BYTES)) }
+    let part: u64 = if all <= len { most } else { (most * len + all - 1) / all };
+    // With `w` of work and `c` to bring each job in, `k` jobs take `w / k + c * k`: least at the root of `w / c`.
+    let work: u64 = range_ns(len, cost) / RANGE_JOB_NS;
+    loop (k: u64 = 0) {
+        if k == part || (k + 1) * (k + 1) >= work { return k }
+        continue(k + 1)
+    }
+}
+
+/// Deals the walk's slot out to itself and the `k` slots with a bit in `free`, whose jobs are yet to come.
+@overflow(wrap)
+pub fn ranges_deal(at: u64, walk: u64, free: u64, k: u64) {
+    let mine: u64 = at + ranges_slot(walk) * RANGE_BYTES;
+    let cost: u64 = range_word(mine + RG_COST);
+    loop {
+        let v: u64 = range_word(mine);
+        let each: u64 = range_len(v) / (k + 1);
+        if each == 0 { return () }
+        let lo: u64 = (v >> 32) - each * k;
+        if !range_swap(mine, v, v & RANGE_ITEMS_MAX | lo << 32) { continue }
+        loop (left: u64 = free) {
+            if left == 0 { return () }
+            let to: u64 = at + std.u64.trailing_zeros(left) * RANGE_BYTES;
+            range_word_set(to + RG_COST, cost);
+            range_word_set(to, lo | (lo + each) << 32);
+            lo = lo + each;
+            continue(left & (left - 1))
+        }
+    }
+}
+
+/// Puts back the items that the walk at `walk` claimed and did not begin, all after the one it is at. The slot where
+/// another job should go on, or [[WALK_LEFT]] if there is nothing for one.
+@overflow(wrap)
+pub fn ranges_leave(at: u64, count: u64, walk: u64) -> u64 {
+    let slot: u64 = ranges_slot(walk);
+    if slot == WALK_LEFT { return slot }
+    let mine: u64 = at + slot * RANGE_BYTES;
+    let lo: u64 = rt_load_u64(walk, WALK_NEXT) + 1;
+    let hi: u64 = rt_load_u64(walk, WALK_END);
+    if lo < hi {
+        loop {
+            let v: u64 = range_word(mine);
+            if range_swap(mine, v, v - hi + lo) { break }
+        }
+        rt_store_u64(walk, WALK_END, lo)
+    }
+    if range_len(range_word(mine)) == 0 && !ranges_worth(at, count) { return WALK_LEFT }
+    // How long the others took says nothing about items that wait.
+    range_word_set(mine + RG_COST, 0);
+    rt_store_u64(walk, WK_SLOT, WALK_LEFT);
+    slot
+}
+
+/// Which items are whose is all that these words order: the items are read-only, and the scope's exit waits for the
+/// results.
+@inline(always)
+priv fn range_swap(at: u64, was: u64, v: u64) -> bool {
+    std.rt.atomic_cas_at<u64>(at, was, v, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed).1
+}
+@inline(always)
+priv fn range_word(at: u64) -> u64 { std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Relaxed) }
+@inline(always)
+priv fn range_word_set(at: u64, v: u64) { std.rt.atomic_store_at<u64>(at, v, std.sync.Ordering.Relaxed) }
+
+@inline(always)
+@overflow(wrap)
+priv fn range_len(v: u64) -> u64 { sub_sat_u64(v >> 32, v & RANGE_ITEMS_MAX) }
+
+/// How long `len` items take. Any that need a second count as if they needed just that.
+@inline(always)
+@overflow(wrap)
+priv fn range_ns(len: u64, cost: u64) -> u64 {
+    let most: u64 = 1_000_000_000;
+    if cost >= most * RANGE_COST_ITEMS { len * most } else { len * cost / RANGE_COST_ITEMS }
+}
+
+/// Whether half of what a slot with the words `v` and `cost` holds is worth taking.
+@inline(always)
+@overflow(wrap)
+priv fn range_big(v: u64, cost: u64) -> bool {
+    let len: u64 = range_len(v);
+    len != 0 && (cost == 0 || range_ns(len - len / 2, cost) >= RANGE_WORTH_NS)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn range_begin(walk: u64, lo: u64, k: u64, now: u64) {
+    rt_store_u64(walk, WALK_NEXT, lo);
+    rt_store_u64(walk, WALK_END, lo + k);
+    rt_store_u64(walk, WK_STEP, k);
+    rt_store_u64(walk, WK_SINCE, now)
+}
+
+/// Counts `took` items that needed `spent` ns, and tells the others what the items cost once that is sure.
+@overflow(wrap)
+priv fn range_count(mine: u64, walk: u64, took: u64, spent: u64) {
+    let items: u64 = took;
+    let ns: u64 = spent;
+    if spent < RANGE_SURE_NS {
+        items = items + rt_load_u64(walk, WK_ITEMS);
+        ns = ns + rt_load_u64(walk, WK_NS);
+        if ns < RANGE_SURE_NS {
+            rt_store_u64(walk, WK_ITEMS, items);
+            rt_store_u64(walk, WK_NS, ns);
+            return ()
+        }
+    }
+    rt_store_u64(walk, WK_ITEMS, 0);
+    rt_store_u64(walk, WK_NS, 0);
+    range_word_set(mine + RG_COST, ns * RANGE_COST_ITEMS / items + 1)
+}
+
+/// Claims one item from half of what another slot holds, rounded up, and moves the rest of it to the walk's own slot,
+/// which is empty. One, for these may take longer than those before. Looks at each slot once, from the walk's own on,
+/// so that jobs which end together do not all go for the same.
+@overflow(wrap)
+priv fn range_steal(at: u64, count: u64, walk: u64) -> bool {
+    let slot: u64 = ranges_slot(walk);
+    let mine: u64 = at + slot * RANGE_BYTES;
+    for d: u64 in 1..count {
+        let other: u64 = at + (if slot + d < count { slot + d } else { slot + d - count }) * RANGE_BYTES;
+        loop {
+            let v: u64 = range_word(other);
+            let cost: u64 = range_word(other + RG_COST);
+            if !range_big(v, cost) { break }
+            let len: u64 = range_len(v);
+            let hi: u64 = v >> 32;
+            let lo: u64 = hi - (len - len / 2);
+            if !range_swap(other, v, v & RANGE_ITEMS_MAX | lo << 32) { continue }
+            range_word_set(mine + RG_COST, cost);
+            range_word_set(mine, lo + 1 | hi << 32);
+            range_begin(walk, lo, 1, std.rt.monotonic_ns());
+            return true
+        }
+    }
+    false
+}

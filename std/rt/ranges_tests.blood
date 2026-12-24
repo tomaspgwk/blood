@@ -1,0 +1,285 @@
+/// The items of `std.tasks.par_map` and `par_for` as ranges that their jobs share ([[ranges_claim]]), and what that
+/// is for: neither items that wait nor uneven ones hold up the others.
+namespace std.rt;
+
+/// `count` slots, the first with `n` items.
+priv fn slots_with(count: u64, n: u64) -> u64 {
+    let at = rt_alloc(count * RANGE_BYTES)
+    for i in 0..count * RANGE_BYTES / 8 { rt_store_u64(at, i * 8, 0) }
+    ranges_open(at, n)
+    at
+}
+
+priv fn slot_word(at: u64, r: u64) -> u64 { rt_load_u64(at, r * RANGE_BYTES) }
+
+/// The walk of a job in slot `r`.
+priv fn walk_in(r: u64) -> u64 {
+    let walk = rt_alloc(WALK_BYTES)
+    ranges_enter(r, walk)
+    walk
+}
+
+/// The item `walk` is at and the end of its claim.
+priv fn walk_at(walk: u64) -> (u64, u64) { (rt_load_u64(walk, WALK_NEXT), rt_load_u64(walk, WALK_END)) }
+
+test "a job claims from the front of its slot and another takes half of the end" {
+    let slots = slots_with(4, 100)
+    let first = walk_in(0)
+    let second = walk_in(3)
+
+    let mine = ranges_claim(slots, 4, first)
+    let theirs = ranges_claim(slots, 4, second)
+
+    assert mine && theirs
+    assert walk_at(first) == (0, 1)
+    assert walk_at(second) == (50, 51)
+    assert slot_word(slots, 0) == (1 | 50 << 32)
+    assert slot_word(slots, 3) == (51 | 100 << 32)
+    for a in [slots, first, second] { rt_free(a) }
+}
+
+test "a job whose item waits puts back what it did not begin and claims no more" {
+    let slots = slots_with(2, 100)
+    let walk = walk_in(0)
+    let _ = ranges_claim(slots, 2, walk)
+    // As if it had claimed ten and was at the fifth.
+    rt_store_u64(slots, 0, 10 | 100 << 32)
+    rt_store_u64(walk, WALK_NEXT, 4)
+    rt_store_u64(walk, WALK_END, 10)
+
+    let next = ranges_leave(slots, 2, walk)
+    let again = ranges_leave(slots, 2, walk)
+
+    assert next == 0 && again == WALK_LEFT
+    assert walk_at(walk) == (4, 5)
+    assert slot_word(slots, 0) == (5 | 100 << 32)
+    assert !ranges_claim(slots, 2, walk)
+    for a in [slots, walk] { rt_free(a) }
+}
+
+test "a job whose item waits has nobody come when there is nothing left" {
+    let slots = slots_with(2, 1)
+    let walk = walk_in(0)
+    let _ = ranges_claim(slots, 2, walk)
+
+    let next = ranges_leave(slots, 2, walk)
+
+    assert next == WALK_LEFT
+    assert ranges_slot(walk) == 0
+    for a in [slots, walk] { rt_free(a) }
+}
+
+test "a slot is dealt out without losing or repeating an item" {
+    for n in [1u64, 5u64, 6u64, 97u64, RANGE_ITEMS_MAX] {
+        let slots = slots_with(6, n)
+        let walk = walk_in(0)
+
+        ranges_deal(slots, walk, 0b111010, 4)
+
+        let next: u64 = 0
+        for r in [0u64, 1u64, 3u64, 4u64, 5u64] {
+            let word = slot_word(slots, r)
+            if word == 0 { continue }
+            assert word & RANGE_ITEMS_MAX == next
+            next = word >> 32
+        }
+        assert next == n
+        assert slot_word(slots, 2) == 0
+        for a in [slots, walk] { rt_free(a) }
+    }
+}
+
+priv fn nap(us: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: us.to_i64() * 1000 }) }
+
+/// Whether the jobs of this pool wait off their threads.
+priv fn waits_off_thread() -> bool needs { std.tasks.Tasks } {
+    scope {
+        let t: std.tasks.Task<bool, std.tasks.NoError> = fork { stack_can_wait() }
+        t.join_ok()
+    }
+}
+
+/// How many ms `f` takes.
+priv fn ms_of(f: || -> ()) -> u64 {
+    let start = std.rt.monotonic_ns()
+    f()
+    (std.rt.monotonic_ns() - start) / 1_000_000
+}
+
+test "par_map: items that sleep do so side by side, however many there are for each thread" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let items: Vec<u64> = [i for i in 0u64..4_000]
+        let out: Vec<u64> = []
+
+        let took = ms_of(|| -> () { out = std.tasks.par_map(items.view_of(), |i: u64| -> u64 { nap(50_000); i * 3 }) })
+
+        assert out == [i * 3 for i in 0u64..4_000]
+        if waits_off_thread() { assert took < 4_000 * 50 / std.tasks.Tasks.width() / 2 }
+    }
+}
+
+test "par_map: more items that wait than may do so at a time all come through, in order" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let items: Vec<u64> = [i for i in 0u64..50_000]
+
+        let out = std.tasks.par_map(items.view_of(), |i: u64| -> u64 { nap(2_000); i ^ 5 })
+
+        for i in 0u64..50_000 { assert out[i] == i ^ 5 }
+    }
+}
+
+test "par_map inside par_map: the sleeps of all items overlap" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let outer: Vec<u64> = [i for i in 0u64..60]
+        let inner: Vec<u64> = [i for i in 0u64..60]
+        let out: Vec<u64> = []
+
+        let took = ms_of(|| -> () {
+            out = std.tasks.par_map(outer.view_of(), |i: u64| -> u64 {
+                nap(1_000)
+                let sum: u64 = 0
+                for v in std.tasks.par_map(inner.view_of(), |k: u64| -> u64 { nap(40_000); i * k }) { sum = sum + v }
+                sum
+            })
+        })
+
+        assert out == [i * 1_770 for i in 0u64..60]
+        if waits_off_thread() { assert took < 3_600 * 40 / std.tasks.Tasks.width() / 2 }
+    }
+}
+
+test "par_for visits each item once, whatever they cost and wherever they wait" {
+    let seen = rt_alloc(30_000 * 8)
+    for i in 0u64..30_000 { rt_store_u64(seen, i * 8, 0) }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for round in 0u64..5 {
+            let items: Vec<u64> = [i for i in 0u64..30_000]
+
+            std.tasks.par_for(items.view_of(), |i: u64| -> () {
+                let kind = (i * 2_654_435_761 >> 7) % 1_000_003 + round
+                if kind % 97 == 0 { nap(kind % 700) }
+                if kind % 89 == 0 { for k in 0..kind % 100_000 { let _ = std.u64.black_box(k) } }
+                if kind % 83 == 0 { let _ = scope { let t: std.tasks.Task<u64, std.tasks.NoError> = fork { nap(10); i }; t.join_ok() } }
+                let _ = std.rt.atomic_fetch_add_at<u64>(seen + i * 8, 1, .AcqRel)
+            })
+        }
+    }
+    for i in 0u64..30_000 { assert rt_load_u64(seen, i * 8) == 5 }
+    rt_free(seen)
+}
+
+test "par_map: heavy items at the end do not stay with the thread that got there" {
+    provide { std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 4 { return }
+        let items: Vec<u64> = [i for i in 0u64..4_000]
+
+        let who = std.tasks.par_map(items.view_of(), |i: u64| -> u64 {
+            let steps: u64 = if i < 3_900 { 50 } else { 2_000_000 }
+            for k in 0..steps { let _ = std.u64.black_box(k) }
+            std.perf.thread_id()
+        })
+
+        let most: u64 = 0
+        for i in 3_900u64..4_000 { most = std.num.max(most, [1u64 for k in 3_900u64..4_000 if who[k] == who[i]].len()) }
+        assert most < 60
+    }
+}
+
+test "par_map: items may wait for later ones" {
+    provide { std.tasks.PoolTasks } {
+        if !waits_off_thread() { return }
+        let ch: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        let items: Vec<u64> = [i for i in 0u64..600]
+
+        let out = std.tasks.par_map(items.view_of(), |i: u64| -> u64 {
+            if i < 300 { ch.recv() ?? 0 } else { let _ = ch.send(i); 0 }
+        })
+
+        let sum: u64 = 0
+        for v in out { sum = sum + v }
+        assert sum == 134_850
+        std.sync.Channel.close_drain(move ch, |move _v: u64| -> () {})
+    }
+}
+
+test "par_map_dynamic and par_for_chunks_mut: sleeps overlap whatever the size of a chunk" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let items: Vec<u64> = [i for i in 0u64..2_001]
+        let mapped: Vec<u64> = []
+        let cells: Vec<u64> = Vec.filled(2_001, 7u64)
+
+        let map_ms = ms_of(|| -> () {
+            mapped = std.tasks.par_map_dynamic(items.view_of(), 100, |i: u64| -> u64 { nap(50_000); i + 1 })
+        })
+        let chunk_ms = ms_of(|| -> () {
+            std.tasks.par_for_chunks_mut(mut cells.view_of_mut(), 2, |c: u64, mut part: [u64]| -> () {
+                nap(50_000)
+                for k in 0..part.len() { part[k] = part[k] + c * 2 + k }
+            })
+        })
+
+        assert mapped == [i + 1 for i in 0u64..2_001]
+        assert cells == [i + 7 for i in 0u64..2_001]
+        if waits_off_thread() {
+            assert map_ms < 2_000 * 50 / std.tasks.Tasks.width() / 2
+            assert chunk_ms < 1_000 * 50 / std.tasks.Tasks.width() / 2
+        }
+    }
+}
+
+priv shareable extern service SlowCall { @target(os = "linux", os = "macos") fn usleep(us: u32) -> i32 = "usleep"; }
+
+/// Blocks the thread for `us`, as a read of a slow socket does.
+priv fn slow_call(us: u32) {
+    let tok = enter_blocking(.Syscall)
+    let _ = provide { SlowCall } { SlowCall.usleep(us) }
+    exit_blocking(tok)
+}
+
+test "par_map: items whose calls block the thread do not hold the others up for long" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = [i for i in 0u64..600]
+        let out: Vec<u64> = []
+
+        let took = ms_of(|| -> () { out = std.tasks.par_map(items.view_of(), |i: u64| -> u64 { slow_call(100_000); i + 9 }) })
+
+        assert out == [i + 9 for i in 0u64..600]
+        if waits_off_thread() && std.tasks.Tasks.width() < 40 { assert took < 600 * 100 / std.tasks.Tasks.width() / 2 }
+    }
+}
+
+test "par_map: quick calls after slow ones do not keep sending jobs" {
+    if std.os.target_os() > 1u8 { return }
+    let most = std.sync.Atomic.new<u64>(0)
+    let now = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = [i for i in 0u64..40_000]
+
+        std.tasks.par_for(items.view_of(), |i: u64| -> () {
+            slow_call(if i < 40 { 1_000 } else { 0 })
+            if i > 20_000 {
+                let n = now.fetch_add(1, .AcqRel) + 1
+                if n > most.load(.Relaxed) { most.store(n, .Relaxed) }
+                let _ = now.fetch_sub(1, .AcqRel)
+            }
+        })
+
+        assert std.sync.Atomic.into_inner(move most) <= 4 * std.tasks.Tasks.width() + 64
+    }
+    assert std.sync.Atomic.into_inner(move now) == 0
+}
+
+/// How many ms 200 sleeps of 20 ms take in a `par_map`.
+priv fn naps_ms() -> i32 {
+    let items: Vec<u64> = [i for i in 0u64..200]
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let took = ms_of(|| -> () { let _ = std.tasks.par_map(items.view_of(), |i: u64| -> u64 { nap(20_000); i }) })
+        if waits_off_thread() { std.num.min(took / 20, 200).to_i32() } else { 1 }
+    }
+}
+
+@timeout(ms: 60000)
+test "par_map: one thread is enough for items that sleep to do so side by side" {
+    assert fresh_pool_child(1, 1, || -> i32 { naps_ms() })? < 60i32
+}
