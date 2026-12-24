@@ -7171,6 +7171,51 @@ priv fn pool_alloc_spill_with(
     p
 }
 
+/// Pushes a job that fits its slot onto this thread's own deque while an older job still waits there.
+/// Whether it did; if not, nothing changed and [[pool_fork_with]] takes the general way.
+///
+/// Whoever pushed the older job saw to it that a carrier looks at this deque: one that searches now, or one
+/// that ends its job or its wait before it may park. No carrier parks while a deque holds a job, and a
+/// thief that empties one looks again, so the younger job needs no wake of its own. The read of `top`
+/// after the fence proves the older job was still there once the younger one could be seen.
+@inline
+@overflow(trap)
+priv fn pool_fork_beside(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    let hint: u64 = tls_get(TLS_POOL_SLOT_HINT);
+    if hint == 0 || pay > JOB_INLINE { return false }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    if page == 0 || tls_get(TLS_POOL_SLOT_PAGE) != page || (tls_get(TLS_FLAGS) & BLK_WORKER_BIT) != 0 { return false }
+    let me: u64 = hint - 1;
+    if me >= POOL_SLOTS || pool_ld(page_tid_at(page, me)) != pool_tid() { return false }
+    let d: u64 = page_deque_at(page, me);
+    let busy: bool = if me == 0 {
+        pool_ld(page + POOL_SPAWNED_OFF) >= 2 && !pool_any_dead_on(page)
+    } else {
+        pool_ld(d + DQ_BUSY) == DQ_RUNNING
+    };
+    if !busy || !pool_slot_holds_p(page, me) || (pool_ld(d + DQ_BLK_GEN) & 1) != 0 { return false }
+    let b: u64 = pool_ld(d + DQ_BOTTOM);
+    let t: u64 = std.rt.atomic_load_at<u64>(d + DQ_TOP, std.sync.Ordering.Acquire);
+    let st_a: u64 = dq_stamp_addr(d, b);
+    if t >= b || b - t >= RING_SLOTS || st_a == 0 { return false }
+    let cur_tag: u64 = tls_get(TLS_POOL_ROOT_TAG);
+    if cur_tag == 0 && me != 0 { return false }
+    let tag: u32 = if cur_tag != 0 { cur_tag.to_u32() } else { JOB_ROOT_SLOT0_TAG };
+    let s: u64 = rt_load_u64(d, DQ_RING) + ((b & RING_MASK) << 6);
+    let stamp: u64 = dq_next_push_seq(d);
+    std.rt.atomic_store_at<u64>(st_a, STAMP_WRITING, std.sync.Ordering.Relaxed);
+    std.sync.fence(std.sync.Ordering.Release);
+    pool_copy_inline_env(s, env, pay);
+    pool_st(s + JOB_CODE, code); pool_st(s + JOB_LIVE, live); pool_st(s + JOB_PAY, job_pack_pay(pay, tag));
+    std.rt.atomic_store_at<u64>(st_a, stamp, std.sync.Ordering.Release);
+    std.rt.atomic_store_at<u64>(d + DQ_BOTTOM, u64_add_wrap(b, 1), std.sync.Ordering.Release);
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    if std.rt.atomic_load_at<u64>(d + DQ_TOP, std.sync.Ordering.Acquire) >= b && pool_need_wake_after_seqcst(page) {
+        pool_wake_or_spawn_on(page, tag, false)
+    }
+    true
+}
+
 @inline
 @overflow(trap)
 priv fn pool_fork_with(live: u64, code: u64, env: u64, pay: u64, hooks: ForkHooks) -> bool {
@@ -7273,6 +7318,7 @@ priv fn pool_fork_with(live: u64, code: u64, env: u64, pay: u64, hooks: ForkHook
 /// fork whose parent blocks on a channel or mutex before joining cannot deadlock.
 @overflow(trap)
 pub fn pool_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    if pool_fork_beside(live, code, env, pay) { return true }
     let none: (u64, u64, u64) = (0u64, 0u64, 0u64);
     pool_fork_with(live, code, env, pay, ForkHooks { prepare: none, alloc: none, ring: none, out_a: 0u64 })
 }
@@ -9242,6 +9288,65 @@ priv fn pool_waited(live: u64, cell: u64, cap: u64) -> bool {
     }
 }
 
+/// Joins the task this thread forked last, while its job still waits at the bottom of deque `d` and
+/// this thread already runs a job: takes the job back and calls it. Whether it did; if not, nothing
+/// changed and [[pool_wait]] takes the general way.
+///
+/// The slot already counts as busy and holds its token, and at export depth 0 a trap ends the process,
+/// so nothing here has to be found by an unwind: no claim window, no run frame.
+@overflow(trap)
+priv fn pool_join_newest_on(page: u64, me: u64, d: u64, live: u64, cell: u64) -> bool {
+    let b0: u64 = pool_ld(d + DQ_BOTTOM);
+    if b0 <= pool_ld(d + DQ_TOP) { return false }
+    let b: u64 = b0 - 1;
+    let st_a: u64 = dq_stamp_addr(d, b);
+    if st_a == 0 { return false }
+    let s: u64 = rt_load_u64(d, DQ_RING) + ((b & RING_MASK) << 6);
+    if pool_ld(s + JOB_LIVE) != live || !job_slot_has_cell(s, cell) { return false }
+    let nested: bool = if me == 0 { pool_ld(page + POOL_SLOT0_ACTIVE_OFF) != 0 } else { pool_ld(d + DQ_BUSY) == DQ_RUNNING };
+    if !nested || !pool_slot_holds_p(page, me) || tls_get(std.sync.TLS_EXPORT_DEPTH) != 0 || rt_prof_active() { return false }
+    let st: u64 = pool_ld(st_a);
+    if st == 0 || (st & (STAMP_CLAIMED | STAMP_WRITING)) != 0 { return false }
+    let job: PoolJob = pool_read(s);
+    if job.migrated { return false }
+    pool_st(d + DQ_BOTTOM, b);
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    if pool_ld(d + DQ_TOP) >= b {
+        pool_st(d + DQ_BOTTOM, b0);
+        return false
+    }
+    // No thief can reach the index any more, and only the joiner of `cell`, this thread, may claim it from
+    // the interior: the job needs no stamp CAS.
+    std.rt.atomic_store_at<u64>(st_a, 0, std.sync.Ordering.Release);
+    let env = JobEnv { cell: job.e0, w1: job.e1, w2: job.e2, w3: job.e3, w4: job.e4 };
+    let spilled: bool = job.pay > JOB_INLINE;
+    let prev_tag: u64 = tls_get(TLS_POOL_ROOT_TAG);
+    let prev_cell: u64 = tls_get(TLS_CANCEL_CELL);
+    let prev_hub: u64 = tls_get(TLS_CANCEL_HUB);
+    let (prev_mask, prev_cont) = interrupt_save_clear();
+    let prev_job_id: u64 = job_id_enter(false);
+    if job.tag != 0 { tls_set(TLS_POOL_ROOT_TAG, job.tag.to_u64()) }
+    provide { JobSys } { JobSys.run(job.code, if spilled { job.e0 } else { job_env_addr(env) }) };
+    let trap: u8 = tls_take_job_trap();
+    tls_set(TLS_CANCEL_CELL, prev_cell);
+    tls_set(TLS_CANCEL_HUB, prev_hub);
+    interrupt_restore(prev_mask, prev_cont);
+    job_id_restore(prev_job_id);
+    tls_set(TLS_POOL_ROOT_TAG, prev_tag);
+    if spilled { rt_free(job.e0) }
+    pool_stat_completed_inc(page, me);
+    if trap != 0 {
+        let _ = scope_meta_publish_trap_chain(page, live, trap, false);
+        pool_done_wake(page, live_done_trap(live, trap))
+    } else if std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) == 1 {
+        // The only child left ends on its owner's thread: nobody else counts on this word or waits on it.
+        std.rt.atomic_store_at<u64>(live, 0, std.sync.Ordering.Release)
+    } else {
+        pool_done_at_cell(page, live, cell)
+    }
+    true
+}
+
 /// Lets an off-pool waiter (`me == POOL_SLOTS`) steal or interior-claim a matching `(live, cell)`
 /// job from active worker deques so batch migration from the injector cannot strand a cross-layer
 /// exact joiner or non-recoverable scope waiter.
@@ -9286,6 +9391,10 @@ pub fn pool_wait(live: u64, cell: u64, cap: u64) {
     // [[pool_need_spawn_on]] while it sits on a scope: mark it `DQ_WAITING` for the whole wait and
     // restore `DQ_IDLE` explicitly before `pool_wait_check_trap` (which may `_longjmp` past `defer`).
     let my_dq: u64 = if me < POOL_MAX_SLOTS { page_deque_at(page, me) } else { 0 };
+    if cell != 0 && my_dq != 0 && pool_join_newest_on(page, me, my_dq, live, cell) {
+        pool_wait_check_trap(live, cell);
+        return ()
+    }
     let marked_waiting: bool = me > 0 && me < POOL_MAX_SLOTS
         && std.rt.atomic_load_at<u64>(my_dq + DQ_BUSY, std.sync.Ordering.Acquire) == DQ_IDLE;
     if marked_waiting { std.rt.atomic_store_at<u64>(my_dq + DQ_BUSY, DQ_WAITING, std.sync.Ordering.Release) }
