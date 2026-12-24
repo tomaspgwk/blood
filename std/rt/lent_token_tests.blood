@@ -453,60 +453,106 @@ priv fn lent_page(target: u64, held: u64) -> u64 {
     page
 }
 
-test "a job that computes past the quantum stops counting against the limit" {
+test "holders that compute past the quantum leave one lane open, before any job waits" {
     let page = lent_page(4, 4)
     defer rt_free(page)
-    let q = POOL_HOG_QUANTUM_NS
-    pool_hog_scan(page, q)
-    pool_hog_scan(page, 2 * q - 1)
+    let (q, lanes) = (POOL_HOG_QUANTUM_NS, Lanes {})
+    pool_hog_scan(page, q, mut lanes, false)
+    pool_hog_scan(page, 2 * q - 1, mut lanes, false)
     assert pool_p_limit_on(page) == 4 && pool_p_free(page) == 0
-    // Slot 3 ended a job, so three hogs leave three tokens for the next jobs, before any of them waits.
-    pool_stat_completed_inc(page, 3)
-    pool_hog_scan(page, 2 * q)
-    assert pool_ld(page + POOL_HOGS_OFF) == 3 && pool_p_free(page) == 3
-    assert pool_target_on(page) == 4
+    pool_hog_scan(page, 2 * q, mut lanes, false)
+    assert pool_p_free(page) == 1 && pool_target_on(page) == 4
+    // One of the four ends its job, waits or gives its token back: that is the lane, and no loan is needed.
+    pool_stat_completed_inc(page, 0)
+    pool_hog_scan(page, 2 * q + 1, mut lanes, false)
+    assert pool_p_limit_on(page) == 4
+    pool_hog_scan(page, 3 * q + 1, mut lanes, false)
+    assert pool_p_limit_on(page) == 5
+    pool_st(page_deque_at(page, 2) + DQ_BLK_GEN, 1)
+    pool_hog_scan(page, 3 * q + 2, mut lanes, false)
+    assert pool_p_limit_on(page) == 4
 }
 
-test "a hog counts again once it ends its job, waits or gives its token back" {
+test "lanes double while short jobs pass and others wait, up to a full width" {
+    let l = Lanes {}
+    assert lanes_look(mut l, 1, 4, 4, false, true) == 1
+    assert lanes_look(mut l, 2, 4, 4, true, true) == 2
+    assert lanes_look(mut l, 3, 4, 4, false, true) == 2
+    assert lanes_look(mut l, 4, 4, 4, true, true) == 4
+    assert lanes_look(mut l, 5, 4, 4, true, true) == 4
+    // Nobody waits: enough lanes are open.
+    let m = Lanes {}
+    assert lanes_look(mut m, 1, 4, 4, true, false) == 1
+    // Holders that do not compute are lanes already.
+    let n = Lanes {}
+    assert lanes_look(mut n, 1, 4, 2, false, true) == 0
+    // Without hogs everything starts over.
+    assert lanes_look(mut l, 6, 4, 0, true, true) == 0 && lanes_look(mut l, 7, 4, 4, false, true) == 1
+}
+
+test "a long job that takes a lane closes it, ever longer, until a short one passes" {
+    let (l, q) = (Lanes {}, POOL_HOG_QUANTUM_NS)
+    assert lanes_look(mut l, 0, 4, 4, false, true) == 1
+    // The fifth hog keeps its token, and no sixth one follows yet.
+    assert lanes_look(mut l, 1, 4, 5, false, true) == 1
+    assert lanes_look(mut l, q, 4, 5, false, true) == 1
+    assert lanes_look(mut l, q + 1, 4, 5, false, true) == 2
+    assert lanes_look(mut l, q + 2, 4, 6, false, true) == 2
+    assert lanes_look(mut l, 3 * q + 1, 4, 6, false, true) == 2
+    assert lanes_look(mut l, 3 * q + 2, 4, 6, false, true) == 3
+    // One ends. The lane it leaves opens again for a short job.
+    assert lanes_look(mut l, 3 * q + 3, 4, 5, true, true) == 3 && l.gap_ns == q
+}
+
+test "a program that only computes gets hardly more threads than its width" {
+    // Every lane goes to another job of 50 ms, over one second.
+    let (l, held, peak) = (Lanes {}, 24u64, 0u64)
+    let ends: Vec<u64> = Vec.new<u64>()
+    for ms in 0..1000u64 {
+        ends.retain { e => e > ms }
+        let more = lanes_look(mut l, ms * 1_000_000, 24, held + ends.len(), false, true)
+        if ends.len() < more { ends.push(ms + 50) }
+        if more > peak { peak = more }
+    }
+    assert peak <= 5
+}
+
+test "a short job that passes opens a lane, and a carrier that takes a token or ends a long job does not" {
     let page = lent_page(4, 4)
     defer rt_free(page)
-    let q = POOL_HOG_QUANTUM_NS
-    pool_hog_scan(page, q)
-    pool_hog_scan(page, 2 * q)
-    assert pool_ld(page + POOL_HOGS_OFF) == 4
+    let (q, lanes) = (POOL_HOG_QUANTUM_NS, Lanes {})
+    pool_hog_scan(page, q, mut lanes, true)
+    pool_hog_scan(page, 2 * q, mut lanes, true)
+    assert pool_p_take(page, 4)
+    pool_hog_scan(page, 2 * q + 1, mut lanes, true)
+    assert lanes.open == 1
     pool_stat_completed_inc(page, 0)
-    assert pool_p_give(page, 1)
-    pool_st(page_deque_at(page, 2) + DQ_BLK_GEN, 1)
-    pool_hog_scan(page, 2 * q + 1)
-    assert pool_ld(page + POOL_HOGS_OFF) == 1
-    // Slot 1 took a token for another job: it starts over.
-    assert pool_p_take(page, 1)
-    pool_hog_scan(page, 3 * q)
-    assert pool_ld(page + POOL_HOGS_OFF) == 1
-}
-
-test "hogs raise the limit to twice the target at most" {
-    let page = lent_page(2, 7)
-    defer rt_free(page)
-    pool_hog_scan(page, POOL_HOG_QUANTUM_NS)
-    pool_hog_scan(page, 2 * POOL_HOG_QUANTUM_NS)
-    assert pool_ld(page + POOL_HOGS_OFF) == 2 && pool_p_limit_on(page) == 4 && pool_p_over(page)
+    pool_hog_scan(page, 2 * q + 2, mut lanes, true)
+    assert lanes.open == 1
+    pool_stat_completed_inc(page, 4)
+    pool_hog_scan(page, 2 * q + 3, mut lanes, true)
+    assert lanes.open == 2
+    // The job in the lane waits.
+    pool_st(page_deque_at(page, 4) + DQ_BLK_GEN, 1)
+    pool_hog_scan(page, 2 * q + 4, mut lanes, true)
+    assert lanes.open == 4
 }
 
 test "a pool narrower than its CPUs has no hogs, so it never runs more threads than its width" {
     let page = lent_page(4, 4)
     defer rt_free(page)
-    pool_hog_scan(page, POOL_HOG_QUANTUM_NS)
-    pool_hog_scan(page, 2 * POOL_HOG_QUANTUM_NS)
-    assert pool_p_limit_on(page) == 8
+    let (q, lanes) = (POOL_HOG_QUANTUM_NS, Lanes {})
+    pool_hog_scan(page, q, mut lanes, true)
+    pool_hog_scan(page, 2 * q, mut lanes, true)
+    assert pool_p_limit_on(page) == 5
     // The controller narrows it.
     pool_st(page + POOL_TARGET_OFF, 3)
-    pool_hog_scan(page, 3 * POOL_HOG_QUANTUM_NS)
+    pool_hog_scan(page, 3 * q, mut lanes, true)
     assert pool_p_limit_on(page) == 3
     // Nobody started this page.
     pool_st(page + POOL_TARGET_OFF, 4)
     pool_st(page + POOL_CPUS_OFF, 0)
-    pool_hog_scan(page, 4 * POOL_HOG_QUANTUM_NS)
+    pool_hog_scan(page, 5 * q, mut lanes, true)
     assert pool_p_limit_on(page) == 4
 }
 
@@ -526,14 +572,14 @@ test "a thread gets long turns while its job computes and its usual ones after" 
     defer rt_free(page)
     let st = pool_slot_stats_addr(page, 0)
     pool_st(st + ST_CPU_CLOCK, thread_cpu_clock())
-    let q = POOL_HOG_QUANTUM_NS
-    pool_hog_scan(page, q)
+    let (q, lanes) = (POOL_HOG_QUANTUM_NS, Lanes {})
+    pool_hog_scan(page, q, mut lanes, false)
     assert lent_own_turn() == .Some(usual)
-    pool_hog_scan(page, 2 * q)
+    pool_hog_scan(page, 2 * q, mut lanes, false)
     // Linux tells and takes a turn since 6.12.
     if usual != 0 { assert lent_own_turn() == .Some(POOL_HOG_TURN_NS) }
     pool_stat_completed_inc(page, 0)
-    pool_hog_scan(page, 3 * q)
+    pool_hog_scan(page, 3 * q, mut lanes, false)
     assert lent_own_turn() == .Some(usual) && pool_ld(st + ST_HOG_TID) == 0
 }
 

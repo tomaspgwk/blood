@@ -18,9 +18,9 @@
 ///
 /// Where the pool may use every CPU the process has, a job that computes past [[POOL_HOG_QUANTUM_NS]] stops
 /// counting against the limit ([[pool_hog_scan]]). It goes on where it is, its thread asks the host for long
-/// turns ([[thread_set_turn]]), and the pool keeps a full width for everything else, so neither short jobs
-/// nor jobs that wait queue up behind long ones. A narrower pool never does that: more threads than its
-/// width would use more CPUs than it was given.
+/// turns ([[thread_set_turn]]), and the pool opens lanes beside it ([[Lanes]]), so neither short jobs nor
+/// jobs that wait queue up behind long ones. A narrower pool never does that: more threads than its width
+/// would use more CPUs than it was given.
 namespace std.rt;
 
 @derive(Copy)
@@ -231,8 +231,8 @@ pub const POOL_P_MASK_OFF: u64 = 37632;
 /// Tokens on loan beyond `POOL_TARGET_OFF` ([[pool_lent_due]]). Written only by the rescue thread. It
 /// shares the token mask's line because whoever reads it reads the mask too.
 priv const POOL_LENT_OFF: u64 = 37640;
-/// How many token holders compute past [[POOL_HOG_QUANTUM_NS]], at most `POOL_TARGET_OFF`: the limit grows by
-/// as many ([[pool_p_limit_on]]). Written only by the rescue thread.
+/// How many tokens may be held beyond the target because some holders compute past
+/// [[POOL_HOG_QUANTUM_NS]] ([[Lanes]]). Written only by the rescue thread.
 priv const POOL_HOGS_OFF: u64 = 37648;
 /// The CPUs the process could run on when the pool started. `0` on a page nobody started.
 priv const POOL_CPUS_OFF: u64 = 37656;
@@ -353,8 +353,15 @@ priv const ST_HOG_MOVES: u64 = 64;
 priv const ST_HOG_SINCE_NS: u64 = 72;
 /// The thread whose turns [[pool_hog_scan]] made long, or `0`.
 priv const ST_HOG_TID: u64 = 80;
+/// `1` while the slot counts as a hog.
+priv const ST_HOG_ON: u64 = 88;
+/// `ST_COMPLETED + DQ_BLK_GEN` at the last look: it moves when a job ends or waits, and not when a carrier
+/// takes a token for its next job.
+priv const ST_HOG_PASSES: u64 = 96;
 /// How long a job computes before its token stops counting against the limit ([[pool_hog_scan]]).
 priv const POOL_HOG_QUANTUM_NS: u64 = 2_000_000;
+/// How long at most [[Lanes]] keeps closed after long jobs took one lane after another.
+priv const POOL_LANE_GAP_MAX_NS: u64 = 64_000_000;
 /// The turn a thread asks for while its job computes on: the longest one Linux grants.
 priv const POOL_HOG_TURN_NS: u64 = 100_000_000;
 /// How long the rescue thread lets pass between two samples of the token holders ([[pool_lend]]). It may be
@@ -3892,53 +3899,90 @@ priv fn pool_hog_end(st: u64) {
     }
 }
 
+/// The places the pool keeps for other jobs beside its hogs.
+///
+/// One lane is open at first. Each look that finds jobs waiting and short ones passing doubles the lanes. A
+/// long job that takes one closes them for `gap_ns`, which doubles from one such job to the next, so a
+/// program that only computes runs hardly more threads than its width and keeps its caches.
+priv struct Lanes { open: u64 = 1, closed_until_ns: u64 = 0, gap_ns: u64 = POOL_HOG_QUANTUM_NS, over: u64 = 0 }
+
+/// Answers how many tokens may be held beyond `target` while `hogs` holders compute and, since the last
+/// look, short jobs did or did not pass.
+@overflow(wrap)
+priv fn lanes_look(mut l: Lanes, now_ns: u64, target: u64, hogs: u64, passed: bool, queued: bool) -> u64 {
+    if hogs == 0u64 {
+        l = Lanes {};
+        return 0u64
+    }
+    let over: u64 = sub_sat_u64(hogs, target);
+    if over > l.over {
+        l.open = 1;
+        l.closed_until_ns = add_sat_u64(now_ns, l.gap_ns);
+        l.gap_ns = std.num.min(add_sat_u64(l.gap_ns, l.gap_ns), POOL_LANE_GAP_MAX_NS)
+    } else if passed {
+        if queued { l.open = std.num.min(l.open + l.open, target) }
+        l.gap_ns = POOL_HOG_QUANTUM_NS
+    }
+    l.over = over;
+    let open: u64 = if now_ns < l.closed_until_ns { 0u64 } else { l.open };
+    std.num.min(sub_sat_u64(hogs + open, target), target)
+}
+
 /// Finds the hogs: slots that hold a token and for [[POOL_HOG_QUANTUM_NS]] ended no job, took no token and
-/// were in no wait the runtime knows. Raises the limit by their number, which is at most the target, so a
-/// program that only computes runs at most twice as many threads as its width. A pool narrower than the
-/// CPUs it could run on has no hogs.
+/// were in no wait the runtime knows. Raises the limit by what [[Lanes]] says, which is at most the target.
+/// A pool narrower than the CPUs it could run on has no hogs.
 ///
 /// It looks whether or not a job waits: the next one then finds a token free, not a scan to wait for.
 @overflow(wrap)
-priv fn pool_hog_scan(page: u64, now_ns: u64) {
+priv fn pool_hog_scan(page: u64, now_ns: u64, mut lanes: Lanes, queued: bool) {
     let hogs: u64 = 0;
+    let passed: bool = false;
     let target: u64 = pool_target_on(page);
     let cpus: u64 = pool_ld(page + POOL_CPUS_OFF);
     let narrow: bool = cpus == 0u64 || target < cpus;
     for s: u64 in 0u64..std.num.min(pool_ld(page + POOL_SPAWNED_OFF), POOL_MAX_SLOTS) {
         let st: u64 = pool_slot_stats_addr(page, s);
         if st == 0u64 { continue }
-        if narrow || !pool_slot_chunk_ready(page, s) || !pool_slot_holds_p(page, s)
-            || (pool_ld(page_deque_at(page, s) + DQ_BLK_GEN) & 1u64) != 0u64
-        {
-            if pool_ld(st + ST_HOG_SINCE_NS) != 0u64 { pool_st(st + ST_HOG_SINCE_NS, 0u64) }
-            pool_hog_end(st);
-            continue
+        let ready: bool = pool_slot_chunk_ready(page, s);
+        let blk: u64 = if ready { pool_ld(page_deque_at(page, s) + DQ_BLK_GEN) } else { 0u64 };
+        let done: u64 = pool_ld(st + ST_COMPLETED);
+        let moves: u64 = done + pool_ld(st + ST_TAKEN);
+        let moved: bool = moves != pool_ld(st + ST_HOG_MOVES);
+        if moved { pool_st(st + ST_HOG_MOVES, moves) }
+        if done + blk != pool_ld(st + ST_HOG_PASSES) {
+            pool_st(st + ST_HOG_PASSES, done + blk);
+            if pool_ld(st + ST_HOG_ON) == 0u64 { passed = true }
         }
-        let moves: u64 = pool_ld(st + ST_COMPLETED) + pool_ld(st + ST_TAKEN);
+        let held: bool = !narrow && ready && pool_slot_holds_p(page, s) && (blk & 1u64) == 0u64;
         let since: u64 = pool_ld(st + ST_HOG_SINCE_NS);
-        if since == 0u64 || moves != pool_ld(st + ST_HOG_MOVES) {
-            pool_st(st + ST_HOG_MOVES, moves);
-            pool_st(st + ST_HOG_SINCE_NS, now_ns);
-            pool_hog_end(st)
-        } else if sub_sat_u64(now_ns, since) >= POOL_HOG_QUANTUM_NS {
+        if held && !moved && since != 0u64 && sub_sat_u64(now_ns, since) >= POOL_HOG_QUANTUM_NS {
             hogs = hogs + 1u64;
-            if pool_ld(st + ST_HOG_TID) == 0u64 {
+            if pool_ld(st + ST_HOG_ON) == 0u64 {
+                pool_st(st + ST_HOG_ON, 1u64);
                 let clock: u64 = pool_ld(st + ST_CPU_CLOCK);
                 if clock != 0u64 && std.os.target_os() == 0u8 {
                     let tid: i32 = linux_clock_tid(clock);
                     if thread_set_turn(tid, POOL_HOG_TURN_NS) { pool_st(st + ST_HOG_TID, tid.to_u64()) }
                 }
             }
+            continue
+        }
+        if !held {
+            if since != 0u64 { pool_st(st + ST_HOG_SINCE_NS, 0u64) }
+        } else if moved || since == 0u64 {
+            pool_st(st + ST_HOG_SINCE_NS, now_ns)
+        }
+        if pool_ld(st + ST_HOG_ON) != 0u64 {
+            pool_st(st + ST_HOG_ON, 0u64);
+            pool_hog_end(st)
         }
     }
-    let due: u64 = std.num.min(hogs, target);
+    let due: u64 = lanes_look(mut lanes, now_ns, target, hogs, passed, queued);
     let had: u64 = pool_ld(page + POOL_HOGS_OFF);
     if due != had {
         std.rt.atomic_store_at<u64>(page + POOL_HOGS_OFF, due, .SeqCst);
         // The next pass, asked for here, puts the new tokens to use.
-        if due > had && pool_any_work_on(page) {
-            std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, .SeqCst)
-        }
+        if due > had && queued { std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, .SeqCst) }
     }
 }
 
@@ -3963,6 +4007,7 @@ priv fn pool_rescue_loop(page: u64) {
     let idle_probe_ns: u64 = 0
     let idle_probe_until: u64 = 0
     let next_lend_ns: u64 = 0;
+    let lanes = Lanes {};
     let gen_a: u64 = page + POOL_RESCUE_GEN_OFF;
     if std.os.target_os() != 3 {
         if rt_try_run(rt_job_parts_fn(|| -> () {
@@ -4203,7 +4248,7 @@ priv fn pool_rescue_loop(page: u64) {
             cm_disarmed = !keep_armed;
             let want_preempt: bool = queued && p_held != 0u64;
             pool_preempt_scan(page, now_ns, want_preempt);
-            pool_hog_scan(page, now_ns);
+            pool_hog_scan(page, now_ns, mut lanes, queued);
             if tick.armed {
                 cm_sleep = pool_clotmon_sleep_ns(now_ns, tick);
                 if queued && (cm_sleep == 0u64 || cm_sleep > POOL_PREEMPT_QUANTUM_NS) {
