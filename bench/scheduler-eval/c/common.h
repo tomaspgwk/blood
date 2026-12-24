@@ -120,5 +120,6 @@ int w13_locked_shards(int threads, int use_lock, uint64_t rounds);
 int w14_wakequake(int threads, uint64_t waves);
 int w15_join_order(int threads, const char *order, uint64_t waves);
 int w16_drain_poison(int threads, int do_drain);
+int w17_echo(int threads, const char *arg);
 
 #endif

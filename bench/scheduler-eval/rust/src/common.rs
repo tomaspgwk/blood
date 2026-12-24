@@ -112,7 +112,7 @@ impl Took {
 pub fn tokio_runtime(threads: usize) -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
-        .enable_time()
+        .enable_all()
         .build()
         .unwrap()
 }

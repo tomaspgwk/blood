@@ -6,7 +6,7 @@ int main(int argc, char **argv) {
     int threads = argc > 2 ? atoi(argv[2]) : 0;
     const char *arg = argc > 3 ? argv[3] : "";
     if (threads <= 0) {
-        fprintf(stderr, "usage: scheduler-eval w1..w16 THREADS [ARG]\n");
+        fprintf(stderr, "usage: scheduler-eval w1..w17 THREADS [ARG]\n");
         return 2;
     }
     if (!strcmp(workload, "w1")) return w1_compute_scaling(threads, arg);
@@ -29,5 +29,6 @@ int main(int argc, char **argv) {
     if (!strcmp(workload, "w14")) return w14_wakequake(threads, 16);
     if (!strcmp(workload, "w15")) return w15_join_order(threads, arg, 32);
     if (!strcmp(workload, "w16")) return w16_drain_poison(threads, strcmp(arg, "control") != 0);
+    if (!strcmp(workload, "w17")) return w17_echo(threads, arg);
     return 2;
 }

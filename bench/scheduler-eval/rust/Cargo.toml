@@ -15,7 +15,7 @@ default = ["rt"]
 rt = ["dep:tokio", "dep:rayon"]
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"], optional = true }
 rayon = { version = "1", optional = true }
 
 [profile.release]

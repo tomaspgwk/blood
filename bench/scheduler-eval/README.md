@@ -255,18 +255,18 @@ text too.
 ## Layout
 
 ```
-blood/   package `scheduler-eval`: main.blood, common.blood, w1..w16
+blood/   package `scheduler-eval`: main.blood, common.blood, w1..w17
 go/      module `scheduler-eval`
 rust/    cargo package; `rt` feature = tokio + rayon, without it only the std flavor compiles
-c/       common.h, common.c (channel and pool), w1..w16, main.c
+c/       common.h, common.c (channel and pool), w1..w17, main.c
 runner/         pure-Blood runner package (build, run, validate, parity, tables, JSON)
 run.sh          POSIX sh launcher (builds runner outside repo when stale, then execs)
 run-cgroup.sh   Linux cgroup v2 wrapper (zero Python)
 ```
 
-## Brownout workloads (`w9` to `w16`)
+## Brownout and network workloads (`w9` to `w17`)
 
-Direct-CLI saturation and failure-mode workloads implemented across Blood, Go, Rust (`rt` and
+Direct-CLI saturation, failure-mode and network workloads implemented across Blood, Go, Rust (`rt` and
 `std`), and C with matching work and deterministic checksums. They are invoked directly against
 the built binaries (not included in the default `w1`–`w8` `run.sh` matrix).
 
@@ -280,3 +280,4 @@ the built binaries (not included in the default `w1`–`w8` `run.sh` matrix).
 | `w14` | — | Wakequake: 16 waves of 48 subscribers waking simultaneously on one broadcast to decode 2M steps; tracks `first4` and wave p99. |
 | `w15` | `bitrev` | Join order: 32 waves of 4,096 × 256-step tasks joined in `fifo`, `rev`, or `bitrev` (12-bit reversal) order. |
 | `w16` | `drain` | Bulk-drain poison: 3P1C cap-1024 channel, 10 epochs × 65,536 msgs/producer, with a 1,024-item bulk `drain` (vs individual `control`) before epoch 4. |
+| `w17` | `256` (connections) | Echo over loopback TCP: one task per connection on each side, 200,000 round trips of 64 bytes in total. `mix`: 16 connections, 100 round trips each with a 1 ms pause before each, beside one hog per thread of 150M steps. `served_ns` ends with the last reply, `elapsed_ns` with the hogs. More than 500 connections need a higher `ulimit -n`. |

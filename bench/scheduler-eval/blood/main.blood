@@ -6,7 +6,7 @@ pub fn emit(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("RESULT $line\n") ?? ()
 }
 
-fn run(workload: str, head: str, threads: u64, arg: str) -> Option<str> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Process, CpuClock } {
+fn run(workload: str, head: str, threads: u64, arg: str) -> Option<str> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Process, CpuClock } {
     if workload == "w1" { return .Some(w1_compute_scaling(arg == "skewed")) }
     if workload == "w2" { return .Some(w2_fork_join_micro()) }
     if workload == "w3" { return .Some(w3_mixed_blocking()) }
@@ -27,10 +27,11 @@ fn run(workload: str, head: str, threads: u64, arg: str) -> Option<str> needs { 
     if workload == "w14" { return .Some(w14_wakequake(16)) }
     if workload == "w15" { return .Some(w15_join_order(if arg.len() == 0 { "bitrev" } else { arg }, 32)) }
     if workload == "w16" { return .Some(w16_drain_poison(arg != "control")) }
+    if workload == "w17" { return w17_echo(threads, arg) }
     .None
 }
 
-fn run_checked(workload: str, layer: str, threads: u64, arg: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Process, CpuClock } {
+fn run_checked(workload: str, layer: str, threads: u64, arg: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Process, CpuClock } {
     let head = "workload=$workload runtime=$layer threads=$threads"
     // Read Tasks.width() only after the workload runs (or on w5's timeout path) so lazy pool
     // initialization is included inside the measured region, matching Rayon, Tokio and the C pool,
@@ -47,13 +48,13 @@ fn run_checked(workload: str, layer: str, threads: u64, arg: str) -> u8 needs { 
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Process } {
     let workload = std.sys.Env.arg(0) ?? ""
     let layer = std.sys.Env.arg(1) ?? ""
     let threads = (std.sys.Env.arg(2) ?? "").parse_u64() ?? 0
     let arg = std.sys.Env.arg(3) ?? ""
     if threads == 0 {
-        std.sys.Stdio.eprintln("usage: scheduler-eval w1..w16 pool THREADS [ARG]")
+        std.sys.Stdio.eprintln("usage: scheduler-eval w1..w17 pool THREADS [ARG]")
         return 2
     }
     provide { CpuClock } {

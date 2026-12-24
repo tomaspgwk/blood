@@ -1,0 +1,107 @@
+/// w17: request and reply over loopback TCP. One task per connection serves, one per connection asks: send
+/// 64 bytes, read them back, `rounds` times. `mix` puts one hog per thread beside 16 connections, which pause for
+/// 1 ms before each request.
+namespace bench.sched;
+
+const W17_BYTES: u64 = 64
+const W17_REQUESTS: u64 = 200_000
+const W17_MIX_CONNS: u64 = 16
+const W17_MIX_ROUNDS: u64 = 100
+const W17_MIX_PAUSE_NS: u64 = 1_000_000
+const W17_HOG_STEPS: u64 = 150_000_000
+
+struct EchoOut { tally: Tally, lags: Vec<u64>, end: u64 }
+
+fn w17_serve(move fd: std.os.Fd) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        buf.clear()
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) ?? 0
+        if n == 0 || !(try { std.sys.Net.send(fd, buf.view_of())?; true } catch { _ => false }) { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Serves `conns` connections. The peers of those it cannot accept see theirs reset.
+fn w17_accept(move listener: std.os.Fd, conns: u64) needs { std.tasks.Tasks, std.sys.Net } {
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(conns)
+        for _i in 0..conns {
+            let raw = try { std.os.into_raw(std.sys.Net.accept(listener)?) } catch { _ => -1 }
+            if raw < 0 { break }
+            let job: std.tasks.Task<(), std.tasks.NoError> = fork { w17_serve(std.os.from_raw(raw)) }
+            jobs.push_linear(move job)
+        }
+        std.sys.Net.close_quiet(move listener)
+        for job in move jobs { job.join_ok() }
+    }
+}
+
+fn w17_ask(i: u64, port: u16, rounds: u64, pause: u64, mut o: EchoOut) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(W17_BYTES)
+    let back = std.bytes.Bytes.with_capacity(W17_BYTES)
+    for r in 0..rounds {
+        out.clear()
+        for k in 0..W17_BYTES / 8 { out.push_u64_le(mix(i << 32 | r << 3 | k)) }
+        back.clear()
+        if pause != 0 { std.sys.Clock.sleep(std.time.nanos(pause)) }
+        let at = std.perf.now_ns()
+        std.sys.Net.send(fd, out.view_of())?
+        while back.len() < W17_BYTES {
+            if std.sys.Net.recv_upto(fd, mut back, W17_BYTES - back.len())? == 0 { return }
+        }
+        o.lags.push(std.perf.now_ns() - at)
+        let v: u64 = 0
+        for k in 0..W17_BYTES / 8 { v = fold(v, std.bytes.load_u64_le(back.view_of(), k * 8)) }
+        o.tally = o.tally.add(v)
+    }
+    o.end = std.perf.now_ns()
+}
+
+/// `None` where the host gives no listener.
+pub fn w17_echo(threads: u64, arg: str) -> Option<str> needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, CpuClock } {
+    let mixed = arg == "mix"
+    let pause = if mixed { W17_MIX_PAUSE_NS } else { 0 }
+    let conns = if mixed { W17_MIX_CONNS } else { std.num.max(arg.parse_u64() ?? 256, 1) }
+    let rounds = if mixed { W17_MIX_ROUNDS } else { std.num.max(W17_REQUESTS / conns, 1) }
+    let hogs = if mixed { threads } else { 0 }
+    let options = std.sys.ListenOptions { backlog: 4096 }
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), options)? } catch { _ => return .None }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let from = std.os.into_raw(move listener)
+    let lags: Vec<u64> = Vec.with_capacity(conns * rounds)
+    let tally = Tally { sum: 0, xor: 0, count: 0 }
+    let end: u64 = 0
+    let mark = Mark.begin()
+    scope {
+        let hog_jobs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(hogs)
+        for h in 0..hogs {
+            let job: std.tasks.Task<u64, std.tasks.NoError> = fork { spin(1000 + h, W17_HOG_STEPS) }
+            hog_jobs.push_linear(move job)
+        }
+        let acceptor: std.tasks.Task<(), std.tasks.NoError> = fork { w17_accept(std.os.from_raw(from), conns) }
+        let asks: Vec<std.tasks.Task<EchoOut, std.tasks.NoError>> = Vec.with_capacity(conns)
+        for i in 0..conns {
+            let job: std.tasks.Task<EchoOut, std.tasks.NoError> = fork {
+                let o = EchoOut { tally: Tally { sum: 0, xor: 0, count: 0 }, lags: Vec.with_capacity(rounds), end: 0 }
+                try { w17_ask(i, port, rounds, pause, mut o)? } catch { _ => () }
+                o
+            }
+            asks.push_linear(move job)
+        }
+        for job in move asks {
+            let out = job.join_ok()
+            tally = tally.merge(out.tally)
+            for lag in out.lags { lags.push(lag) }
+            end = std.num.max(end, out.end)
+        }
+        acceptor.join_ok()
+        for job in move hog_jobs { tally = tally.add(job.join_ok()) }
+    }
+    let took = mark.end()
+    if tally.count != conns * rounds + hogs { return .Some("status=ERROR conns=$conns answered=${tally.count} ${took.fields()} checksum=0") }
+    lags.sort()
+    .Some("status=OK conns=$conns requests=${conns * rounds} hogs=$hogs served_ns=${end - mark.wall} p50_ns=${pct(lags, 50)} p99_ns=${pct(lags, 99)} max_ns=${pct(lags, 100)} ${took.fields()} checksum=${tally.checksum()}")
+}

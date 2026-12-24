@@ -12,6 +12,7 @@ mod w6_mutex_storm;
 mod w7_preemption_hog;
 mod w8_fork_flood;
 mod w9_16_brownouts;
+mod w17_echo;
 
 fn main() {
     common::now_ns();
@@ -24,7 +25,7 @@ fn main() {
         "std" => false,
         _ => {
             eprintln!(
-                "usage: scheduler-eval w1..w16 rt|std THREADS [ARG] (rt needs the `rt` feature)"
+                "usage: scheduler-eval w1..w17 rt|std THREADS [ARG] (rt needs the `rt` feature)"
             );
             std::process::exit(2);
         }
@@ -59,6 +60,7 @@ fn main() {
         "w14" => w9_16_brownouts::w14(rt, threads, 16),
         "w15" => w9_16_brownouts::w15(rt, threads, if extra.is_empty() { "bitrev" } else { extra }, 32),
         "w16" => w9_16_brownouts::w16(rt, threads, extra != "control"),
+        "w17" => w17_echo::run(rt, threads, extra),
         _ => std::process::exit(2),
     };
     println!("{head} {tail}");

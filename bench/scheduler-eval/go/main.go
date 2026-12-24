@@ -13,7 +13,7 @@ func main() {
 	workload, arg := args[0], args[2]
 	threads, _ := strconv.Atoi(args[1])
 	if threads <= 0 {
-		fmt.Fprintln(os.Stderr, "usage: scheduler-eval w1..w16 THREADS [ARG]")
+		fmt.Fprintln(os.Stderr, "usage: scheduler-eval w1..w17 THREADS [ARG]")
 		os.Exit(2)
 	}
 	runtime.GOMAXPROCS(threads)
@@ -79,6 +79,8 @@ func main() {
 		fmt.Println(head, w15JoinOrder(ord, 32))
 	case "w16":
 		fmt.Println(head, w16DrainPoison(arg != "control"))
+	case "w17":
+		fmt.Println(head, w17Echo(threads, arg))
 	default:
 		os.Exit(2)
 	}
