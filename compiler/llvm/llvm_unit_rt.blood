@@ -457,7 +457,9 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else {
         write_arena_foreign_exit(mut out, link, pal, target, Option<UnitSym>.None)
     }
-    write_export_frame_runtime(mut out, link, export_frame_mode(mode), target)
+    if rt_tls_moves(mode, target) { write_c_frame_count(mut out, link, mode, target) }
+    else { write_export_frame_runtime(mut out, link, export_frame_mode(mode), target) }
+    write_stack_switch(mut out, link, mode, target)
     // A native `--cdylib` is loaded into a process Blood does not own: a foreign thread keeps its
     // arena and every `@export` it calls is guarded, so a trap refuses that call instead of the process.
     if cdylib_firewall(mode, target) { write_cdylib_embed_runtime(mut out, link, target) }
@@ -467,7 +469,8 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     if cdylib_firewall(mode, target) {
         write_cdylib_run_job(mut out, link, target, pal, rt.apple_objc)
     } else {
-        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
+        let wm_addr = rt_tls_addr_call(mode, target, "@__blood_arena_wm")
+        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = $wm_addr\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = ${rt_tls_addr_call(mode, target, "@__blood_arena_drops")}\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  %wmq = $wm_addr\n  store i64 %wm, ptr %wmq, align 8\n  ret void\n}\n\n")
     }
     push_crash_unwind_runtime(mut out, link, target, cdylib_firewall(mode, target), mode, image)
     if target is LlvmTarget.Wasm32Wasi {

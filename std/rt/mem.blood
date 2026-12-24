@@ -436,6 +436,9 @@ pub const TLS_CONT_END: u64 = 336u64;
 /// (`ST_PREEMPT`) on the global root pool page (word 43), or `0` when not attached to a global
 /// pool slot.
 pub const TLS_PREEMPT_PTR: u64 = 344u64;
+/// The C frames under the running Blood code on this thread (word 44), counted by `@c_fn` entries and C
+/// callbacks where jobs may change threads.
+pub const TLS_C_FRAMES: u64 = 352u64;
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.

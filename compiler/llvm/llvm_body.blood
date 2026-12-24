@@ -451,6 +451,11 @@ priv fn push_unwind_end(mut e: Emit, mut fe: FnEmitter, c: FnCtx, prev: u32) {
     let hi = std.rt.TLS_MASK_DEPTH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64
     let off_s = ir_id("", off)
     let hi_s = ir_id("", hi)
+    if rt_tls_moves(c.rt_mode, c.target) {
+        emit_ir2(mut e.out, fe, "  %uwe_tp_~n = ~0\n  %uwe_p_~n = getelementptr i8, ptr %uwe_tp_~n, i64 ~1\n  %uwe_cur_~n = load i64, ptr %uwe_p_~n, align 8\n", n, rt_tls_addr_call(c.rt_mode, c.target, rc.sym), off_s)
+        emit_ir2(mut e.out, fe, "  %uwe_hi_~n = and i64 %uwe_cur_~n, ~0\n  %uwe_lo_~n = zext i32 ~1 to i64\n  %uwe_nv_~n = or i64 %uwe_hi_~n, %uwe_lo_~n\n  store i64 %uwe_nv_~n, ptr %uwe_p_~n, align 8\n", n, hi_s, reg_ssa(fe, prev))
+        return
+    }
     emit_ir1(mut e.out, fe, "  %uwe_tp_~n = ~0\n", n, rt_tls_addr_call(c.rt_mode, c.target, rc.sym))
     emit_ir2(mut e.out, fe, "  %uwe_p_~n = getelementptr inbounds i8, ptr %uwe_tp_~n, ~0 ~1\n", n, idx_ty, off_s)
     emit_ir0(mut e.out, fe, "  %uwe_cur_~n = load i64, ptr %uwe_p_~n, align 8\n", n)

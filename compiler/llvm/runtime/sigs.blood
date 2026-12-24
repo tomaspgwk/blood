@@ -729,7 +729,7 @@ priv const RT_BIT_HEAP_BYTES: u8 = rt_lo_bit_index(RtLoBit.HeapBytes)
 
 /// Runtime exports in their stable emission order. Bodies and target-specific C imports do
 /// not affect this ABI; only library exports add rows.
-pub const RT_SIGS: [RtSig; 105] = [
+pub const RT_SIGS: [RtSig; 107] = [
     RtSig { sym: "@__blood_buf_empty", shape: RtShape.Global { ty: "[8 x i8]", storage: RtStorage.Global, align: 64 } },
     RtSig { sym: "%ArenaDropNode", shape: RtShape.Type { body: "{ ptr, i64, ptr, i64, ptr }" } },
     RtSig { sym: "@__blood_heap_allocs", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_HEAP_ALLOCS, owner: StateOwner.Heap, need_bit: RT_BIT_HEAP_ALLOCS }) } },
@@ -828,6 +828,8 @@ pub const RT_SIGS: [RtSig; 105] = [
     RtSig { sym: "@__blood_crash_handler", shape: RtShape.Function { ret: "void", params: "i32, ptr, ptr", attrs: " cold noinline nounwind" } },
     RtSig { sym: "@__blood_rt_init", shape: RtShape.Function { ret: "void", params: "", attrs: " cold noinline nounwind" } },
     RtSig { sym: "@__blood_rt_thread_init", shape: RtShape.Function { ret: "void", params: "", attrs: " cold noinline nounwind" } },
+    RtSig { sym: "@__blood_stack_ready", shape: RtShape.Function { ret: "i64", params: "", attrs: " nounwind" } },
+    RtSig { sym: "@__blood_stack_switch", shape: RtShape.Function { ret: "void", params: "i64, i64", attrs: " noinline nounwind" } },
     RtSig { sym: "@__blood_export_enter", shape: RtShape.Function { ret: "void", params: "ptr, ptr, i64", attrs: " nounwind" } },
     RtSig { sym: "@__blood_export_leave", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " nounwind" } },
     RtSig { sym: "@blood_rt_run_job", shape: RtShape.Function { ret: "void", params: "i64, i64", attrs: " nounwind" } },
@@ -933,12 +935,23 @@ pub fn rt_decl_emit_key(row: UnitRtDecl) -> str {
     rt_decl_alt_emit_key(row) ?? row.sym.clone()
 }
 
+/// Whether a unit at `mode` on `target` runs jobs that may park on one thread and go on running on
+/// another ([[std.rt.stack_park]]). LLVM reuses an `llvm.threadlocal.address` across a call, so such a unit
+/// reads the thread pointer through [[rt_tls_addr_call]]'s assembly form, which a call invalidates.
+pub fn rt_tls_moves(mode: RtMode, target: LlvmTarget) -> bool {
+    mode is .Program && target is .X86_64Linux
+}
+
 /// The LLVM IR call expression yielding the `ptr` to runtime thread-local `sym` at `mode`/`target`:
-/// either `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`) or
-/// `call ptr @llvm.threadlocal.address.p0(ptr <sym>)`.
+/// `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`), or `call ptr @llvm.threadlocal.address.p0(ptr <sym>)`,
+/// or an assembly form where jobs change threads ([[rt_tls_moves]]). That one reads memory no other code of the
+/// function reaches: LLVM reuses it across a store, and not across a call that may switch stacks. The symbol is an
+/// operand and not text, or an LTO link would drop its definition as unused.
 pub fn rt_tls_addr_call(mode: RtMode, target: LlvmTarget, sym: str) -> str {
     if rt_tls_uses_accessor(mode, target) {
         "call ptr ${rt_tls_accessor_sym(sym)}()"
+    } else if rt_tls_moves(mode, target) {
+        "call ptr asm \"movq %fs:0, $0\\0A\\09leaq $${1:p}@TPOFF($0), $0\", \"=r,^Ws\"(ptr $sym) nounwind memory(inaccessiblemem: read)"
     } else {
         "call ptr @llvm.threadlocal.address.p0(ptr $sym)"
     }

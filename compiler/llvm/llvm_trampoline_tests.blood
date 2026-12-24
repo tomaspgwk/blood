@@ -60,7 +60,7 @@ test "a mutable slice crosses a trampoline without readonly, a record slot takes
     assert ir.contains("store i64 %p1, ptr %pa1, align 4")
     assert ir.contains("ptr nonnull align 4 %pa1") && !ir.contains("readonly align 4 %pa1")
     assert !ir.contains("@__blood_cbctx_")
-    assert ir.contains("%cb_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
+    assert ir.contains("%cb_base_p = ${rt_tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_arena_base")}") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
     assert ir.contains("call void @__blood_cb_arena_exit()")
     assert tracked_meta(memo).tls.contains("@__blood_arena_wm") && tracked_meta(memo).tls.contains("@__blood_arena_base")
 }
@@ -340,6 +340,7 @@ test "a trampoline checks mut slices and %sret for overlap, traps a length or po
         let dir = std.os.temp_dir("/tmp", "blood-w06c-tramp")?
         shard_test_write("$dir/t.ll", full)?
         let h = "#include <stdint.h>\n#include <unistd.h>\n#include <sys/wait.h>\ntypedef struct { uint64_t a, b, c; } Big;\n"
+        h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\n")
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\nextern void w06c_cb(Big *, uint32_t *, uint64_t, uint32_t *, uint64_t);\nstatic uint32_t buf[64]; static Big out;\n")
         h.push("static int trapped(void (*f)(void)) { pid_t p = fork(); if (!p) { f(); _exit(0); } int s = 0; waitpid(p, &s, 0); return WIFEXITED(s) && WEXITSTATUS(s) == 42; }\n")
         h.push("static void t_overlap(void) { w06c_cb(&out, buf, 8, buf + 4, 8); }\nstatic void t_mul(void) { w06c_cb(&out, buf, (1ULL << 62) + 1, buf + 32, 1); }\n")
@@ -471,6 +472,7 @@ test "a C callback's lone slice traps a bool byte past 1, a length whose bytes o
         let dir = std.os.temp_dir("/tmp", "blood-lone-tramp")?
         shard_test_write("$dir/t.ll", full)?
         let h = "#include <stdint.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
+        h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\n")
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\nextern void lone_bool(uint8_t *, uint64_t);\nextern void lone_u32(uint32_t *, uint64_t);\nstatic uint8_t flags[4] = { 0, 1, 1, 0 }, bad[4] = { 0, 1, 2, 0 }; static uint32_t buf[16];\n")
         h.push("static int trapped(void (*f)(void)) { pid_t p = fork(); if (!p) { f(); _exit(0); } int s = 0; waitpid(p, &s, 0); return WIFEXITED(s) && WEXITSTATUS(s) == 42; }\n")
         h.push("static void t_bool(void) { lone_bool(bad, 4); }\nstatic void t_mul(void) { lone_u32(buf, (1ULL << 62) + 1); }\nstatic void t_wrap(void) { lone_u32((uint32_t *)(uintptr_t)-16, 8); }\n")

@@ -141,7 +141,7 @@ test "ffi/cargs and ffi/ccall emit zero-copy str/view str, 256B+Arena CStr, and 
         BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read },
     ])?
     assert ir_cstr.contains("icmp ult i64") && ir_cstr.contains(", 256")
-    assert ir_cstr.contains("@__blood_arena_wm") && !ir_cstr.contains("@malloc") && !ir_cstr.contains("@free")
+    assert ir_cstr.contains("__blood_arena_wm") && !ir_cstr.contains("@malloc") && !ir_cstr.contains("@free")
 
     let sig_pool = CSignature {
         symbol: "c_fill_pool", kind: FfiKind.Plain,

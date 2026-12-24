@@ -821,5 +821,7 @@ priv fn push_freestanding_unwind_and_jobs(mut out: str, link: str) {
     out.push("define ${link}void @__blood_unwind_write(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf) cold noinline #0 {\nentry:\n  ret void\n}\n")
     out.push("define ${link}void @__blood_crash_handler(i32 %signo, ptr %info, ptr %uc) cold noinline #0 {\nentry:\n  ret void\n}\n")
     out.push("define ${link}void @__blood_rt_thread_init() cold noinline #0 {\nentry:\n  ret void\n}\n")
+    out.push("define ${link}i64 @__blood_stack_ready() #0 {\nentry:\n  ret i64 0\n}\n")
+    out.push("define ${link}void @__blood_stack_switch(i64 %save, i64 %to) #0 {\nentry:\n  ret void\n}\n")
     out.push("define ${link}void @__blood_rt_init() cold noinline #0 {\nentry:\n  ret void\n}\n")
 }

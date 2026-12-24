@@ -93,6 +93,28 @@ pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode
     }
 }
 
+/// The C frames under a job, counted in [[std.rt.TLS_C_FRAMES]]: C may keep a thread's addresses in
+/// registers, so a job parks off its thread only while no such frame is on its stack.
+pub fn write_c_frame_count(mut out: str, link: str, mode: RtMode, target: LlvmTarget) {
+    let word = "  %t = ${rt_tls_addr_call(mode, target, "@__blood_rt_tls")}\n  %w = getelementptr inbounds [64 x i64], ptr %t, i64 0, i64 ${std.rt.TLS_C_FRAMES / 8u64}\n  %n = load i64, ptr %w, align 8\n"
+    out.push("define ${link}void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm) #0 {\nentry:\n${word}  %m = add i64 %n, 1\n  store i64 %m, ptr %w, align 8\n  ret void\n}\n\n")
+    out.push("define ${link}void @__blood_export_leave(ptr %f) #0 {\nentry:\n${word}  %m = sub i64 %n, 1\n  store i64 %m, ptr %w, align 8\n  ret void\n}\n\n")
+}
+
+/// `@__blood_stack_switch(save, to)` pushes the callee-saved registers, stores the stack pointer at
+/// `save` and goes on with the stack saved at `to`. `@__blood_stack_ready()` answers whether the running
+/// job may leave this thread: one C frame (the stack's own entry) and no drop in progress. Where [[rt_tls_moves]] does not hold no job ever may, and nothing calls the switch.
+pub fn write_stack_switch(mut out: str, link: str, mode: RtMode, target: LlvmTarget) {
+    if !rt_tls_moves(mode, target) {
+        out.push("define ${link}i64 @__blood_stack_ready() #0 {\nentry:\n  ret i64 0\n}\n\ndefine ${link}void @__blood_stack_switch(i64 %save, i64 %to) #0 {\nentry:\n  ret void\n}\n\n")
+        return
+    }
+    let word = std.rt.TLS_C_FRAMES / 8u64
+    out.push("define ${link}i64 @__blood_stack_ready() #0 {\nentry:\n  %t = ${rt_tls_addr_call(mode, target, "@__blood_rt_tls")}\n  %w = getelementptr inbounds [64 x i64], ptr %t, i64 0, i64 $word\n  %n = load i64, ptr %w, align 8\n  %c = icmp eq i64 %n, 1\n")
+    out.push("  %dp = ${rt_tls_addr_call(mode, target, "@__blood_draining")}\n  %d = load i8, ptr %dp, align 1\n  %dn = icmp eq i8 %d, 0\n  %ok = and i1 %c, %dn\n  %r = zext i1 %ok to i64\n  ret i64 %r\n}\n\n")
+    out.push("define ${link}void @__blood_stack_switch(i64 %save, i64 %to) naked noinline #0 {\nentry:\n  call void asm sideeffect \"pushq %rbp\\0Apushq %rbx\\0Apushq %r12\\0Apushq %r13\\0Apushq %r14\\0Apushq %r15\\0Amovq %rsp, (%rdi)\\0Amovq (%rsi), %rsp\\0Apopq %r15\\0Apopq %r14\\0Apopq %r13\\0Apopq %r12\\0Apopq %rbx\\0Apopq %rbp\\0Aretq\", \"\"()\n  unreachable\n}\n\n")
+}
+
 /// Marker-bounded Darwin per-frame unwind for frames that do not own a unique `jmp_buf`
 /// (`--export-rt` / `--dylib` wrappers, and callback/block frames under `cdylib_firewall`): each
 /// guarded frame links a `[5 x ptr]` sentinel onto `@__blood_ctx_restore_head` (`slot == &n[2]`,

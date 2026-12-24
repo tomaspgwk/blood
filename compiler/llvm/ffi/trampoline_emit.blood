@@ -370,7 +370,12 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
         push_cb_mask_node(mut body, mut t, mut traps, rt_mode)?
         push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
     }
-    let unwind_mode = if unwind_eh { TrampUnwind.EhCleanup } else { TrampUnwind.Plain }
+    let unwind_mode = if unwind_eh { TrampUnwind.EhCleanup } else if rt_tls_moves(rt_mode, target) { TrampUnwind.Counted } else { TrampUnwind.Plain }
+    if unwind_mode is TrampUnwind.Counted {
+        let link = rt_visibility(rt_mode)
+        traps.sites.push(decl_row("@__blood_export_enter", "declare ${link}void @__blood_export_enter(ptr, ptr, i64) nounwind"))
+        traps.sites.push(decl_row("@__blood_export_leave", "declare ${link}void @__blood_export_leave(ptr) nounwind"))
+    }
     let value = tramp_call(mut body, mut t, m, mut memo, f, abi, sym, move args, cb.ret, c_sret, env_ty, ctx_val, res_ty, res_al, flags, unwind_mode)?
     for b in backs { body.push(b) }
     let result = tramp_c_value(mut body, mut t, mut traps, m, mut memo, cb.ret, value_ty, value)?
@@ -488,9 +493,11 @@ pub fn push_front(mut v: Vec<str>, x: str) {
 /// Calls the closure; on `fails`, records the error into the stack `Env` slot and branches to `cb_abort`.
 priv fn tramp_call(mut body: str, mut t: Tramp, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, sym: str, move args: Vec<str>, ret: CRet, c_sret: bool, env_ty: str, ctx_val: str, res_ty: str, res_al: u64, flags: HeadFlags, unwind: TrampUnwind) -> Option<str> fails { BodyGap } {
     push_caller_site(abi, mut args, "@.blame_host", "-1")
-    let call_kw: str = match unwind { TrampUnwind.Plain => "call", TrampUnwind.EhCleanup => "invoke" }
+    if unwind is TrampUnwind.Counted { body.push("  call void @__blood_export_enter(ptr null, ptr null, i64 0)\n") }
+    let call_kw: str = match unwind { TrampUnwind.Plain | TrampUnwind.Counted => "call", TrampUnwind.EhCleanup => "invoke" }
     let call_tail: str = match unwind {
         TrampUnwind.Plain => "\n"
+        TrampUnwind.Counted => "\n  call void @__blood_export_leave(ptr null)\n"
         TrampUnwind.EhCleanup => "\n          to label %cb_ok unwind label %cb_eh_cleanup\ncb_ok:\n"
     }
     match f.fails {

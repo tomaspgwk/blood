@@ -160,7 +160,7 @@ priv struct RtProcessBoundary {
     priv vm_safe: bool
 }
 
-priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 10] = [
+priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 17] = [
     RtProcessBoundary { label: "rt_alloc", vm_safe: true },
     RtProcessBoundary { label: "rt_free", vm_safe: true },
     RtProcessBoundary { label: "pool_block_hint", vm_safe: true },
@@ -171,13 +171,20 @@ priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 10] = [
     RtProcessBoundary { label: "enter_blocking", vm_safe: true },
     RtProcessBoundary { label: "exit_blocking", vm_safe: true },
     RtProcessBoundary { label: "det_sched_dispatch", vm_safe: true },
+    RtProcessBoundary { label: "stack_hook", vm_safe: true },
+    RtProcessBoundary { label: "stack_park_for", vm_safe: true },
+    RtProcessBoundary { label: "stack_sleep", vm_safe: true },
+    RtProcessBoundary { label: "wake_uncounted", vm_safe: true },
+    RtProcessBoundary { label: "lane_join", vm_safe: true },
+    RtProcessBoundary { label: "task_box_free", vm_safe: true },
+    RtProcessBoundary { label: "exchange_held_scope", vm_safe: true },
 ]
 
 priv fn rt_process_boundary_sym(label: str) -> compiler.SymbolHash {
     compiler.symbol_hash(compiler.public_symbol("std.rt.${label}"))
 }
 
-priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 10] = [
+priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 17] = [
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[0].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[1].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[2].label),
@@ -188,6 +195,13 @@ priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 10] = [
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[7].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[8].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[9].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[10].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[11].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[12].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[13].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[14].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[15].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[16].label),
 ]
 
 /// Trusted `std.rt` runtime boundaries listed in `RT_PROCESS_BOUNDARIES` whose

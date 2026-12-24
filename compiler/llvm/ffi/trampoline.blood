@@ -871,8 +871,9 @@ pub enum TrampEntry {
 /// returned by [[tramp_lower_params]].
 pub struct TrampParams { c_params: Vec<str>, args: Vec<str>, backs: Vec<str>, regions: Vec<CRegion>, body: str, post_disjoint: str }
 
-/// Whether [[tramp_call]] emits a plain `call` or an `invoke` unwinding to `%cb_eh_cleanup`.
+/// Whether [[tramp_call]] emits a plain `call`, one counted as a C frame that pins the thread below it
+/// (`Counted`, where [[rt_tls_moves]]), or an `invoke` unwinding to `%cb_eh_cleanup`.
 /// The caller unlinks `%cb_uwnode`/`%cb_mnode` and leaves `@__blood_export_frame` only on the
 /// normal-return and fallible `cb_abort` epilogues, after handle checks and arena teardown.
 @derive(Copy, Eq)
-pub enum TrampUnwind { Plain, EhCleanup }
+pub enum TrampUnwind { Plain, Counted, EhCleanup }

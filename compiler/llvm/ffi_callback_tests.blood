@@ -472,6 +472,7 @@ test "Clang C11 round-trip executes qsort_r, nested reentrant callbacks, mut Vec
         shard_test_write("$dir/cb.ll", ir)?
         let h = "#define _GNU_SOURCE\n#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
         h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { 0 };\n")
+        h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\n")
         h.push("void __blood_trap_utf8_boundary(const void *s) { (void)s; _exit(43); }\n")
         h.push("void __blood_trap_callback_off_thread(const void *s) { (void)s; _exit(44); }\n")
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(45); }\n")
@@ -865,6 +866,7 @@ test "a C string call with errno joins its NUL path as false for a bool and as t
             let h = "#include <errno.h>\n#include <stdint.h>\n#include <string.h>\n#include <unistd.h>\n"
             h.push("typedef struct { const char *p; uint64_t len; uint64_t cap; } BStr;\n")
             h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { 0 };\n")
+            h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\n")
             h.push("void __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
             h.push("void __blood_trap_callback_off_thread(const void *s) { (void)s; _exit(44); }\n")
             h.push("extern int32_t blood_flag_s(const BStr *path, uint8_t *ok);\n")
@@ -1002,7 +1004,7 @@ test "a trampoline on a foreign pthread frees the arena it adopted, and clang-23
     let cb = CCallback { params: [CParam.Int { scalar: BirScalar.I64 }, CParam.Int { scalar: BirScalar.I64 }, CParam.Handle { nullable: false }], ret: CRet.Int { scalar: BirScalar.I32 }, target: Option.Some(2), captures: 2, ctx_param: Option.Some(2u8) }
     let ir: str = ""
     trampoline_ir(mut ir, m, mut memo, mut traps, LlvmTarget.X86_64Linux, unit_flags(), 2, cb)?
-    assert ir.contains("%cb_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
+    assert ir.contains("%cb_base_p = ${rt_tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_arena_base")}") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
     assert ir.contains("br i1 %cb_arena_owned, label %cb_arena_out") && ir.contains("call void @__blood_cb_arena_exit()")
     assert ir.contains("cb_arena_out:") && ir.contains("cb_ret:")
     assert tracked_meta(memo).tls.contains("@__blood_arena_base") && tracked_meta(memo).tls.contains("@__blood_arena_wm")

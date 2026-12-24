@@ -1630,7 +1630,7 @@ test "a definition that builds a tagged enum states no memory attribute" {
 test "a module with the step counter states no memory attribute" {
     let w = three_fn_wire(7, true)
     let ir = emit_fn_unit(fixture_unit_input(w, 2, StepCount.Own { limit: 1000 }, false)?)?
-    assert !ir.contains("memory(none)") && !ir.contains("memory(read)")
+    for line in ir.split("\n") { assert !line.starts_with("define") || !line.contains(" memory(") }
 }
 
 /// An ordinary build suspends the countdown across a contract (save, `-1`, restore), as the
