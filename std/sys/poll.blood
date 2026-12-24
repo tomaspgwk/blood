@@ -840,7 +840,9 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
             std.Option.None {} => true,
         };
         provide { std.os.EpollSys, std.os.KqueueSys } {
-            if blocks {
+            if blocks && std.os.linux() && std.rt.stack_can_wait() {
+                system_wait_cancellable(mut p, mut out, timeout_ns)?
+            } else if blocks {
                 let tok = std.rt.enter_blocking(.Syscall);
                 defer std.rt.exit_blocking(tok);
                 system_wait_rescued(mut p, mut out, timeout_ns)?

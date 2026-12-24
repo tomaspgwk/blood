@@ -192,3 +192,75 @@ test "a socket made non-blocking after a wait fails instead of waiting, and wait
         assert answers == (true, true, true)
     }
 }
+
+test "a queue of descriptors is waited for like one, until its timeout or an event" {
+    let jobs: u64 = 200
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let pairs: Vec<(i32, i32)> = Vec.with_capacity(jobs)
+        for _ in 0..jobs { pairs.push(tcp_pair()?) }
+        let waiting = std.sync.Atomic.new<u64>(0)
+        let good: u64 = scope {
+            let all: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.with_capacity(jobs)
+            for i in 0..jobs {
+                let raw = pairs[i].1
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                    let fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move fd)
+                    try {
+                        let p = std.sys.Poll.open()?
+                        defer { let _ = try std.sys.Poll.close(mut p) }
+                        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
+                        let events: Vec<std.sys.PollEvent> = Vec.new()
+                        let t0 = std.rt.monotonic_ns()
+                        let early = std.sys.Poll.wait(mut p, mut events, .Some(1_000_000))?
+                        let took = std.rt.monotonic_ns() - t0
+                        let _ = waiting.fetch_add(1, .AcqRel)
+                        let n: u64 = 0
+                        while n == 0 { n = std.sys.Poll.wait(mut p, mut events, .None)? }
+                        early == 0 && took >= 1_000_000 && n == 1 && events[0].token.raw == i && events[0].readable
+                    } catch { _ => false }
+                }
+                all.push_linear(move t)
+            }
+            while waiting.load(.Acquire) < jobs { io_nap(200) }
+            for i in 0..jobs { assert feed(pairs[i].0, b"z", 1, 0) }
+            let n: u64 = 0
+            for t in move all { if t.join_ok() { n = n + 1 } }
+            n
+        }
+        assert good == jobs
+    }
+}
+
+test "a wait on a queue lasts as long as asked beside jobs that compute" {
+    if std.os.target_os() == 3 { return }
+    provide { std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let stop = std.sync.Atomic.new(false)
+        let short: u64 = scope {
+            let hogs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..std.tasks.Tasks.width() + 1 {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { while !stop.load(.Relaxed) { spin_loop_hint() } }
+                hogs.push_linear(move t)
+            }
+            let t: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                try {
+                    let p = std.sys.Poll.open()?
+                    let out: Vec<std.sys.PollEvent> = []
+                    let short: u64 = 0
+                    for _ in 0..6u64 {
+                        let start = monotonic_ns()
+                        let n = try { std.sys.Poll.wait(mut p, mut out, .Some(30_000_000))? } catch { _ => 1 }
+                        if n != 0 || p.was_interrupted() || monotonic_ns() - start < 30_000_000 { short = short + 1 }
+                    }
+                    std.sys.Poll.close(mut p)?
+                    short
+                } catch { _ => std.u64.MAX }
+            }
+            let short = t.join_ok()
+            stop.store(true, .Relaxed)
+            for t in move hogs { t.join_ok() }
+            short
+        }
+        assert short == 0
+    }
+}

@@ -474,6 +474,38 @@ priv fn linux_wait_raw(ep: i32, mut mode: std.sys.LinuxWaitMode, mut batch: std.
 /// Waker's token ([[wake_consume]], clearing `WAKE_STATE_PENDING` after draining so no concurrent
 /// wake is lost); every other entry is a descriptor's and is reported as it came.
 priv fn linux_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 needs { std.os.EpollSys } fails { std.sys.IoError } {
+    if timeout_ns is std.Option.Some { value: 0 } || !std.rt.stack_can_wait() {
+        return linux_wait_once(mut p, mut out, timeout_ns)?.0
+    }
+    // The queue is a descriptor too, and ready to be read once it has an event.
+    let end_ns: u64 = match timeout_ns {
+        std.Option.Some { value: ns } => std.rt.monotonic_ns().saturating_add(ns),
+        std.Option.None {} => 0,
+    };
+    loop {
+        let count: u32 = std.rt.io_count(std.rt.io_entry(p.fd), false);
+        let (n, any): (u64, bool) = linux_wait_once(mut p, mut out, std.Option.Some { value: 0 })?;
+        if any || p.interrupted { return n };
+        if end_ns != 0 && std.rt.monotonic_ns() >= end_ns { p.timed_out_ns = timeout_ns; return n };
+        if !std.rt.io_wait(p.fd, false, count, end_ns) { break };
+    }
+    let tok = std.rt.enter_blocking(.Syscall);
+    defer std.rt.exit_blocking(tok);
+    loop {
+        let left: std.Option<u64> = if end_ns == 0 { std.Option.None } else { std.Option.Some { value: end_ns - std.num.min(end_ns, std.rt.monotonic_ns()) } };
+        let slice: u64 = std.rt.pool_host_wait_slice_ns();
+        let cut: bool = slice != 0 && !(left is std.Option.Some { value: ns } && ns <= slice);
+        let (n, any): (u64, bool) = linux_wait_once(mut p, mut out, if cut { std.Option.Some { value: slice } } else { left })?;
+        if !cut && !any && !p.interrupted { p.timed_out_ns = timeout_ns };
+        if !cut || any || p.interrupted { break n };
+        std.rt.pool_block_hint();
+    }
+}
+
+/// One wait of [[linux_wait]] on the thread, and whether the kernel had any event at all. Its batch is not to stay on
+/// the stack of a job that waits.
+@inline(never)
+priv fn linux_wait_once(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> (u64, bool) needs { std.os.EpollSys } fails { std.sys.IoError } {
     out.truncate(0);
     let batch: std.os.EpollEvents512 = std.os.EpollEvents512 { words: [0; 2048] };
     let mode: std.sys.LinuxWaitMode = p.wait_mode;
@@ -497,7 +529,7 @@ priv fn linux_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, t
             out.push(std.sys.epoll_event_of(data, flags));
         };
     }
-    out.len()
+    (out.len(), rc > 0)
 }
 
 /// `wait` on a `kqueue` queue: clears `out`, waits once into a 64-slot stack batch (`3072` B,
