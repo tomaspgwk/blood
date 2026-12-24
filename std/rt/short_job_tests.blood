@@ -1,0 +1,152 @@
+/// Jobs shorter than the cost to move them: a thread joins its own newest one in place
+/// ([[pool_join_newest_on]]), forks beside an older one without a wake ([[pool_fork_beside]]), and only
+/// [[POOL_PACED_MAX]] carriers go for the ones of a single deque.
+namespace std.rt;
+
+priv fn short_page(width: u64) -> u64 {
+    let page = r5_zero_buf(POOL_PAGE_BYTES)
+    pool_st(page + POOL_WIDTH_OFF, width)
+    pool_st(page + POOL_TARGET_OFF, width)
+    pool_st(page + POOL_SPAWNED_OFF, width)
+    page
+}
+
+test "a thief that comes back at once for the same code is paced, and one of other code or a slow one is not" {
+    let page = short_page(4)
+    let st = pool_slot_stats_addr(page, 1)
+
+    pool_pace_note_on(page, 1, 0x100)
+    let first = pool_paced_on(page, 1, 0x100)
+    // A last steal in the future: the next one comes right after it however slow this host is.
+    pool_st(st + ST_STEAL_NS, std.rt.monotonic_ns() + 1_000_000_000)
+    pool_pace_note_on(page, 1, 0x100)
+    let again = (pool_paced_on(page, 1, 0x100), pool_paced_on(page, 1, 0x200))
+    pool_st(st + ST_STEAL_NS, std.rt.monotonic_ns() - 2 * POOL_PACE_NS)
+    pool_pace_note_on(page, 1, 0x100)
+    let slow = pool_paced_on(page, 1, 0x100)
+
+    assert !first && again == (true, false) && !slow
+}
+
+test "a searching unit is given back once, by its owner or by a revoke" {
+    let page = short_page(4)
+
+    assert pool_search_try_enter_on(page, 1) && pool_search_try_enter_on(page, 2)
+    let owner = pool_search_dec_on(page, 1)
+    let last = pool_search_revoke_on(page, 2)
+    let twice = pool_search_revoke_on(page, 2)
+    let late = pool_search_dec_on(page, 2)
+
+    assert owner == (true, false) && last && !twice && late == (false, false)
+    assert pool_ld(page + POOL_SEARCHING_OFF) == 0 && pool_ld(page_deque_at(page, 2) + DQ_SEARCHING) == 0
+    assert pool_search_try_enter_on(page, 2) && pool_ld(page + POOL_SEARCHING_OFF) == 1
+}
+
+test "a carrier that gives its token back stops counting as a searcher" {
+    let page = short_page(4)
+    assert pool_p_take(page, 1) && pool_search_try_enter_on(page, 1)
+
+    let gave = pool_p_release_on(page, 1)
+
+    assert gave && pool_ld(page + POOL_SEARCHING_OFF) == 0
+}
+
+test "the rescue scan takes the unit back from a paced thief whose job runs on" {
+    let page = short_page(4)
+    assert pool_p_take(page, 1) && pool_search_try_enter_on(page, 1)
+    let lanes = Lanes {}
+
+    pool_hog_scan(page, 1_000_000, mut lanes, false)
+    let after_first = pool_ld(page + POOL_SEARCHING_OFF)
+    pool_hog_scan(page, 2_000_000, mut lanes, false)
+
+    assert after_first == 1 && pool_ld(page + POOL_SEARCHING_OFF) == 0
+}
+
+test "a thief that lost claim after claim leaves the deque, and one that wins starts over" {
+    let page = short_page(4)
+
+    for _ in 0..CROWD_MAX { pool_crowd_lost_on(page, 1) }
+    let lost = pool_crowded_on(page, 1)
+    pool_st(page_deque_at(page, 1) + DQ_CROWD, 0)
+
+    assert lost && !pool_crowded_on(page, 1) && !pool_crowded_on(page, 0)
+}
+
+priv fn short_spin(n: u64) -> u64 {
+    let x = n
+    for _ in 0..n { x = std.u64.black_box(x) + 1 }
+    x
+}
+
+priv fn short_tree(depth: u64) -> u64 needs { std.tasks.Tasks } {
+    if depth < 2 { return short_spin(depth) + 1 }
+    scope {
+        let left: std.tasks.Task<u64, std.tasks.NoError> = fork { short_tree_child(depth - 1) }
+        let right = short_tree(depth - 2)
+        left.join_ok() + right
+    }
+}
+priv fn short_tree_child(depth: u64) -> u64 needs { std.tasks.Tasks } { short_tree(depth) }
+
+test "a fork-join tree gives the same answer on every run" {
+    provide { std.tasks.PoolTasks } {
+        let want = short_tree(16)
+        for _ in 0..50 { assert short_tree(16) == want }
+    }
+}
+
+/// Two forks joined newest first, then oldest.
+priv fn short_pair(n: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let b: std.tasks.Task<u64, std.tasks.NoError> = fork { short_spin(n) }
+        let c: std.tasks.Task<u64, std.tasks.NoError> = fork { short_spin(n + 1) }
+        c.join_ok() + b.join_ok()
+    }
+}
+
+test "a job joined in place that joins and forks again leaves its scope empty" {
+    provide { std.tasks.PoolTasks } {
+        for round in 0..200u64 {
+            let sum = scope {
+                let a: std.tasks.Task<u64, std.tasks.NoError> = fork { short_pair(round) }
+                a.join_ok()
+            }
+            assert sum == 4 * round + 2
+        }
+    }
+}
+
+/// A short job, or a `long` one that ends once `width` of them run. Whether it was the latter.
+priv fn short_or_meet(long: bool, width: u64, here: std.sync.Atomic<u64>, go: std.sync.WaitFlag) -> u64 {
+    if !long {
+        let _ = short_spin(8)
+        return 0
+    }
+    if here.fetch_add(1, .AcqRel) + 1 == width { go.notify_all() }
+    let _ = go.wait_timeout(20_000_000_000)
+    1
+}
+
+test "long jobs behind a flood of short ones of the same code all run at once" {
+    provide { std.tasks.PoolTasks } {
+        let width = std.num.min(std.tasks.Tasks.width(), 8)
+        if width < 2 { return }
+        let here = std.sync.Atomic.new<u64>(0)
+        let go: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        let met = scope {
+            let jobs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(4_000 + width)
+            for i in 0..4_000 + width {
+                let long = i >= 4_000
+                let job: std.tasks.Task<u64, std.tasks.NoError> = fork { short_or_meet(long, width, here, go) }
+                jobs.push_linear(move job)
+            }
+            let n: u64 = 0
+            for job in move jobs { n = n + job.join_ok() }
+            n
+        }
+        go.close()
+        let arrived = std.sync.Atomic.into_inner(move here)
+        assert met == width && arrived == width
+    }
+}

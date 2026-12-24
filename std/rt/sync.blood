@@ -358,6 +358,19 @@ priv const ST_HOG_ON: u64 = 88;
 /// `ST_COMPLETED + DQ_BLK_GEN` at the last look: it moves when a job ends or waits, and not when a carrier
 /// takes a token for its next job.
 priv const ST_HOG_PASSES: u64 = 96;
+/// When the slot last took a job from another deque, and the code of that job.
+priv const ST_STEAL_NS: u64 = 104;
+priv const ST_STEAL_CODE: u64 = 112;
+/// The code of the job the slot was done with within [[POOL_PACE_NS]], or `0`: the slot is a paced thief,
+/// and such jobs are shorter than the cost to move them.
+priv const ST_PACED: u64 = 120;
+priv const POOL_PACE_NS: u64 = 1_000;
+/// How many queued jobs a paced thief waits for, and for how many pauses at most.
+priv const POOL_PACE_JOBS: u64 = 8;
+priv const POOL_PACE_PAUSES: u64 = 64;
+/// How many paced thieves look for jobs at once: more of them take turns at the same cache lines and slow
+/// the thread that forks.
+priv const POOL_PACED_MAX: u64 = 2;
 /// How long a job computes before its token stops counting against the limit ([[pool_hog_scan]]).
 priv const POOL_HOG_QUANTUM_NS: u64 = 2_000_000;
 /// How long at most [[Lanes]] keeps closed after long jobs took one lane after another.
@@ -506,9 +519,13 @@ pub const DQ_PUSH_SEQ: u64 = 80
 pub const DQ_DEEP_EXEC: u64 = 88
 /// Owner-only top-level dispatch counter; polls the global injector once every [[POOL_INJ_POLL_TICK]].
 priv const DQ_TICK: u64 = 96
-// Offset `112..120` is currently unused (reserved) between `DQ_TICK` and `DQ_SEARCHING`.
-/// Owner-only flag (`0` or `1`) indicating this detached slot (`slot >= 1`) holds one unit of
-/// [[POOL_SEARCHING_OFF]]. Kept on the owner's 128-byte line (`< DQ_TOP`) to avoid false sharing
+/// Owner-only count of claims this detached slot lost to other thieves since it last ran a job or
+/// parked ([[pool_crowd_lost_on]]).
+priv const DQ_CROWD: u64 = 112
+/// Claims in a row a thief may lose before it leaves the deque to the thieves that win.
+priv const CROWD_MAX: u64 = 3
+/// Whether this detached slot (`slot >= 1`) holds one unit of [[POOL_SEARCHING_OFF]] (`1`), or held one that
+/// [[pool_search_revoke_on]] took back (`2`). Only the owner sets it to `1`. Kept on the owner's 128-byte line (`< DQ_TOP`) to avoid false sharing
 /// with thief `CAS` traffic on `DQ_TOP`.
 priv const DQ_SEARCHING: u64 = 120
 pub const DQ_TOP: u64 = 128u64;
@@ -2627,7 +2644,11 @@ priv fn pool_p_give(page: u64, me: u64) -> bool {
 @overflow(trap)
 priv fn pool_p_release_on(page: u64, me: u64) -> bool {
     let gave = pool_p_give(page, me)
-    if gave { pool_p_handoff(page) }
+    if gave {
+        // A paced thief whose job waits looks for nothing now, and must not hide queued jobs from the handoff.
+        let _ = pool_search_dec_on(page, me)
+        pool_p_handoff(page)
+    }
     gave
 }
 
@@ -3949,6 +3970,11 @@ priv fn pool_hog_scan(page: u64, now_ns: u64, mut lanes: Lanes, queued: bool) {
         let moves: u64 = done + pool_ld(st + ST_TAKEN);
         let moved: bool = moves != pool_ld(st + ST_HOG_MOVES);
         if moved { pool_st(st + ST_HOG_MOVES, moves) }
+        else if ready && s != 0u64 && pool_ld(page_deque_at(page, s) + DQ_SEARCHING) == 1u64
+            && pool_search_revoke_on(page, s) && queued
+        {
+            pool_wake_or_spawn_on(page, 0, true)
+        }
         if done + blk != pool_ld(st + ST_HOG_PASSES) {
             pool_st(st + ST_HOG_PASSES, done + blk);
             if pool_ld(st + ST_HOG_ON) == 0u64 { passed = true }
@@ -5804,7 +5830,7 @@ priv fn pool_worker_register(page: u64, slot: u64, me: u64) {
 priv fn pool_search_try_enter_on(page: u64, slot: u64) -> bool {
     if slot == 0 || slot >= POOL_MAX_SLOTS || !pool_slot_chunk_ready(page, slot) { return false }
     let d: u64 = page_deque_at(page, slot);
-    if std.rt.atomic_load_at<u64>(d + DQ_SEARCHING, std.sync.Ordering.Relaxed) != 0 { return true }
+    if std.rt.atomic_load_at<u64>(d + DQ_SEARCHING, std.sync.Ordering.Relaxed) == 1 { return true }
     let target: u64 = pool_target_on(page);
     if target == 0 { return false }
     loop {
@@ -5827,15 +5853,29 @@ priv fn pool_search_dec_on(page: u64, slot: u64) -> (bool, bool) {
     if slot == 0 || slot >= POOL_MAX_SLOTS || !pool_slot_chunk_ready(page, slot) { return (false, false) }
     let d: u64 = page_deque_at(page, slot);
     if std.rt.atomic_load_at<u64>(d + DQ_SEARCHING, std.sync.Ordering.Relaxed) == 0 { return (false, false) }
-    std.rt.atomic_store_at<u64>(d + DQ_SEARCHING, 0, std.sync.Ordering.Relaxed);
-    let prev: u64 = loop {
+    if std.rt.atomic_swap_at<u64>(d + DQ_SEARCHING, 0, std.sync.Ordering.AcqRel) != 1 { return (false, false) }
+    (true, pool_search_drop_on(page) == 1)
+}
+
+/// Takes the unit of [[POOL_SEARCHING_OFF]] back from slot `slot`, whose job runs on: whether this was the
+/// last searcher, so that the caller must wake a carrier for the jobs that wait.
+@overflow(wrap)
+priv fn pool_search_revoke_on(page: u64, slot: u64) -> bool {
+    let a: u64 = page_deque_at(page, slot) + DQ_SEARCHING;
+    std.rt.atomic_cas_at<u64>(a, 1, 2, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed).1 && pool_search_drop_on(page) == 1
+}
+
+/// Drops one unit of [[POOL_SEARCHING_OFF]] and answers how many there were.
+@inline
+@overflow(wrap)
+priv fn pool_search_drop_on(page: u64) -> u64 {
+    loop {
         let cur: u64 = std.rt.atomic_load_at<u64>(page + POOL_SEARCHING_OFF, std.sync.Ordering.SeqCst);
         if cur == 0 { break 0 }
         if std.rt.atomic_cas_at<u64>(page + POOL_SEARCHING_OFF, cur, cur - 1, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 {
             break cur
         }
-    };
-    (true, prev == 1)
+    }
 }
 
 /// Wakes every non-dead deep-parked slot (unconditionally, even when `spawned < width`) and,
@@ -6020,25 +6060,37 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64) {
                 continue(0)
             }
             let io_yield: bool = pool_ioslot_should_yield_on(page, slot);
-            let searching: bool = if io_yield { false } else { pool_search_try_enter_on(page, slot) };
+            let left: bool = io_yield || pool_crowded_on(page, slot);
+            let searching: bool = if left { false } else { pool_search_try_enter_on(page, slot) };
             let ran: bool = if searching {
                 pool_help_on(page, slot, true, 0, 0)
-            } else if io_yield {
+            } else if left {
                 false
             } else {
                 pool_top_try_inj_on(page, slot, d, true)
             };
             if ran {
                 rt_store_u64(ctx_a, WCTX_CONSEC, 0);
-                let _ = pool_search_leave_on(page, slot);
+                // Still a searcher after a job: a paced thief, one of the few that stay.
+                if pool_ld(self_dq + DQ_SEARCHING) != 0 && pool_ld(page + POOL_SEARCHING_OFF) > POOL_PACED_MAX {
+                    pool_st(self_dq + DQ_CROWD, CROWD_MAX)
+                }
                 if pool_p_over(page) { let _ = pool_p_release_on(page, slot) }
                 continue(0)
             }
-            if searching && spins < 4 && pool_ld(page + POOL_SPIN_SUPPRESS_OFF) == 0 && pool_slot_holds_p(page, slot) { pool_spin_pause(spins); continue(spins + 1) }
+            let crowded: bool = pool_crowded_on(page, slot);
+            if crowded {
+                let (was_s, was_last) = pool_search_dec_on(page, slot);
+                if was_last {
+                    std.sync.fence(std.sync.Ordering.SeqCst);
+                    pool_st(self_dq + DQ_CROWD, 0);
+                    continue(0)
+                }
+            } else if searching && spins < 4 && pool_ld(page + POOL_SPIN_SUPPRESS_OFF) == 0 && pool_slot_holds_p(page, slot) { pool_spin_pause(spins); continue(spins + 1) }
             // Dekker push-vs-searcher-park handshake: drop `POOL_SEARCHING_OFF` with `SeqCst`,
             // fence, rescan, and always wake when `1 -> 0` sees work (never discarding `was_last`
             // across `continue(0)` or an `IoSlot` yield).
-            if pool_search_leave_on(page, slot) && !pool_ioslot_should_yield_on(page, slot) {
+            if !crowded && pool_search_leave_on(page, slot) && !pool_ioslot_should_yield_on(page, slot) {
                 continue(0)
             }
         } else {
@@ -8832,6 +8884,7 @@ priv fn pool_steal_run_on(page: u64, me: u64, d: u64, depth: u64, want_tag: u32,
                 if pool_steal_from_on(page, me, page_deque_at(page, v), depth, want_tag, true) {
                     return true
                 }
+                if pool_crowded_on(page, me) { return false }
             }
             v = v + step;
             if v >= active { v = v - active }
@@ -8894,6 +8947,58 @@ priv fn pool_write_job_raw(dst: u64, job: PoolJob, mirror_cell: u64) {
     pool_st(dst + JOB_PAY, job_pack_pay_migrated(job.pay, job.tag, job.migrated))
 }
 
+/// Notes that slot `me` lost a claim to another thief, and waits away from the victim's cache lines
+/// for a time that doubles with each loss.
+@overflow(wrap)
+priv fn pool_crowd_lost_on(page: u64, me: u64) {
+    if me == 0 || me >= POOL_MAX_SLOTS { return () }
+    let a: u64 = page_deque_at(page, me) + DQ_CROWD;
+    let n: u64 = pool_ld(a);
+    pool_st(a, n + 1);
+    for _: u64 in 0..(8u64 << (n & 3)) { spin_loop_hint() }
+}
+
+/// Notes that slot `me` takes a job of `code` from another deque now.
+@overflow(wrap)
+priv fn pool_pace_note_on(page: u64, me: u64, code: u64) {
+    let st: u64 = pool_slot_stats_addr(page, me);
+    if st == 0 { return () }
+    let now: u64 = std.rt.monotonic_ns();
+    let fast: bool = sub_sat_u64(now, pool_ld(st + ST_STEAL_NS)) < POOL_PACE_NS;
+    pool_st(st + ST_PACED, if fast { pool_ld(st + ST_STEAL_CODE) } else { 0 });
+    pool_st(st + ST_STEAL_NS, now);
+    pool_st(st + ST_STEAL_CODE, code)
+}
+
+/// Whether slot `me` is a paced thief that expects a job of `code` to be as short as the last one. It goes
+/// on counting as a searcher while it runs that job, so no carrier is woken for the next one; should the
+/// job turn out long, [[pool_search_revoke_on]] takes the count back.
+@inline
+@overflow(wrap)
+priv fn pool_paced_on(page: u64, me: u64, code: u64) -> bool {
+    let st: u64 = pool_slot_stats_addr(page, me);
+    st != 0 && code != 0 && pool_ld(st + ST_PACED) == code
+}
+
+/// Lets the owner of a nearly empty deque that holds `n` jobs push on undisturbed for a moment, when
+/// slot `me` has been running jobs shorter than the cost to move them.
+@inline
+@overflow(wrap)
+priv fn pool_pace_wait_on(page: u64, me: u64, n: u64) {
+    if n >= POOL_PACE_JOBS { return () }
+    let st: u64 = pool_slot_stats_addr(page, me);
+    if st == 0 || pool_ld(st + ST_PACED) == 0 { return () }
+    for _: u64 in 0..POOL_PACE_PAUSES { spin_loop_hint() }
+}
+
+/// Whether slot `me` lost so many claims in a row that the queued jobs are shorter than the race
+/// for them: one more thief would only slow the winners down.
+@inline
+@overflow(wrap)
+priv fn pool_crowded_on(page: u64, me: u64) -> bool {
+    me != 0 && me < POOL_MAX_SLOTS && pool_ld(page_deque_at(page, me) + DQ_CROWD) >= CROWD_MAX
+}
+
 /// A thief's take from the top of deque `v` on `page`: an empty victim returns before the `SeqCst` fence,
 /// and the slot is read before the claim, since once the claim lands its owner may wrap around and
 /// refill it. Caller slot 0 (`want_tag != 0`) refuses foreign-root jobs so its `@export` jump
@@ -8908,9 +9013,11 @@ priv fn pool_steal_from_matching_on(
     page: u64, me: u64, v: u64, want_live: u64, want_cell: u64, depth: u64, want_tag: u32, top: bool,
 ) -> bool {
     let t0: u64 = pool_ld(v + DQ_TOP);
-    if t0 >= pool_ld(v + DQ_BOTTOM) { return false }
+    let b0: u64 = pool_ld(v + DQ_BOTTOM);
+    if t0 >= b0 { return false }
     let ring: u64 = rt_load_u64(v, DQ_RING);
     if ring == 0 { return false }
+    if top && me != 0 { pool_pace_wait_on(page, me, b0 - t0) }
     let prev_busy: u64 = pool_enter_claim_on(page, me, top);
     if prev_busy == CLAIM_DENIED { return false };
     let t: u64 = std.rt.atomic_load_at<u64>(v + DQ_TOP, std.sync.Ordering.Acquire);
@@ -8946,7 +9053,12 @@ priv fn pool_steal_from_matching_on(
     // by winning the index CAS alone.
     if !dq_claim_stamp(st_a, st) {
         pool_leave_exec_on(page, me, prev_busy);
+        if top { pool_crowd_lost_on(page, me) }
         return false
+    }
+    if top && me < POOL_MAX_SLOTS {
+        pool_st(page_deque_at(page, me) + DQ_CROWD, 0);
+        pool_pace_note_on(page, me, job.code)
     }
     let (_, won_idx): (u64, bool) = std.rt.atomic_cas_at<u64>(v + DQ_TOP, t, t + 1, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed);
     if won_idx { dq_stamp_retire(st_a, st | STAMP_CLAIMED) }
@@ -8978,7 +9090,7 @@ priv fn pool_exec_claimed_with_wake_on(page: u64, me: u64, job: PoolJob, depth: 
             worker_ctx_claim(ctx, job.live, if job.pay > JOB_INLINE { job.e0 } else { 0 }, 0, exec_d, depth)
         }
     }
-    let was_last: bool = if top && me > 0 { pool_search_dec_on(page, me).1 } else { false };
+    let was_last: bool = if top && me > 0 && !pool_paced_on(page, me, job.code) { pool_search_dec_on(page, me).1 } else { false };
     pool_run_on(page, job, me, exec_d, depth, top, wake_extra || was_last, forked_inline);
     if exec_a != 0 { std.rt.atomic_store_at<u64>(exec_a, 0, std.sync.Ordering.Release) }
     if deep_a != 0 { dq_deep_exec_leave(deep_a) }
@@ -10030,7 +10142,12 @@ priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, i
     std.sync.fence(std.sync.Ordering.SeqCst);
     if me > 0u64 && pool_slot_holds_p_seqcst(page, me) { let _ = pool_p_release_on(page, me) }
     let over: bool = live != 0 && pool_waited(live, cell, cap);
-    let work: bool = pool_runnable_on(page, me, d, live, cell, deep) && (live != 0 || pool_p_free(page) != 0);
+    // A crowded thief leaves queued jobs to a peer that still searches: that peer rescans, or
+    // wakes a parked carrier, once it stops ([[pool_search_dec_on]] pairs with the fence above).
+    let left_to_peer: bool = live == 0 && pool_crowded_on(page, me)
+        && std.rt.atomic_load_at<u64>(page + POOL_SEARCHING_OFF, std.sync.Ordering.SeqCst) != 0;
+    if live == 0 && me < POOL_MAX_SLOTS { pool_st(d + DQ_CROWD, 0) }
+    let work: bool = !left_to_peer && pool_runnable_on(page, me, d, live, cell, deep) && (live != 0 || pool_p_free(page) != 0);
     // The last carrier slot filled after this waiter chose a deep park: it may help anyone now.
     let widened: bool = deep && !pool_wait_local(page, d, live, cell);
     let did_park: bool = !over && !work && !widened;
