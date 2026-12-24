@@ -2013,6 +2013,7 @@ pub fn std.os.set_option(fd: std.os.Fd, level: i32, name: i32, value: i32) needs
         return std.rt.win_net_set_option_raw(fd.raw, level, name, value)?
     }
     let raw: i32 = fd.raw
+    defer std.rt.io_touch(raw, std.rt.IO_MODE)
     let opt: std.os.SockOpt = std.os.SockOpt { value }
     loop {
         let got: std.os.Attempt<()> = try {
@@ -2070,6 +2071,7 @@ pub fn std.os.fcntl_nonblocking(raw: i32, nonblocking: bool) -> () needs { std.o
     if set == nonblocking {
         return
     }
+    defer std.rt.io_touch(raw, std.rt.IO_MODE)
     let wanted: i32 = if nonblocking {
         flags | std.os.O_NONBLOCK
     } else {

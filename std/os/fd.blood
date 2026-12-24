@@ -253,6 +253,7 @@ pub fn std.os.borrow_fd_opt(opt: std.Option<std.os.Fd>) -> std.Option<std.os.Bor
 /// The underlying OS descriptor number while the borrowed owner remains open.
 /// Intended for stdlib-internal syscall wrappers.
 pub fn std.os.BorrowedFd.raw_fd(fd: std.os.BorrowedFd) -> i32 {
+    std.rt.io_touch(fd.raw, std.rt.IO_SHOWN)
     fd.raw
 }
 

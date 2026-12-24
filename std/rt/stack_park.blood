@@ -76,6 +76,8 @@ priv const SR_FIRED: u64 = 464
 priv const SR_ON_WAIT: u64 = 480
 /// The thread's [[TLS_MESSAGES]] when the present run began.
 priv const SR_MESSAGES: u64 = 472
+/// How long the last run took that somebody timed, in nanoseconds.
+priv const SR_TOOK: u64 = 488
 /// The job's `std.tasks.CancelWaitNode`, on the cancel hub of the scope it last waited in. A thread's own stack
 /// has none.
 priv const SR_CANCEL: u64 = 512
@@ -425,6 +427,7 @@ priv fn stack_wait_on(page: u64, addr: u64, expect: u32, deadline: u64) -> bool 
         // What it did may itself have had to wait.
         me = rt_load_u64(rec, SR_SLOT)
     }
+    if stack_is_crowded_out(page, lot) { lane_shut(); return false }
     let ready: u64 = stack_next(page, me);
     if ready == 0 { lane_shut() }
     let home: u64 = rt_load_u64(rec, SR_HOME);
@@ -466,11 +469,16 @@ priv fn stack_wait_on(page: u64, addr: u64, expect: u32, deadline: u64) -> bool 
 priv fn stack_may_wait(page: u64, lot: u64, me: u64) -> bool {
     if (tls_get(TLS_FLAGS) & (TLS_FLAG_UNWIND_LOCKS_MASK | TLS_FLAG_PREEMPT_ACTIVE)) != 0 { return false }
     if tls_get(TLS_DET_SCHED) != 0 || tls_get(HOT_LEASE_OFF) != 0 { return false }
-    if (pool_ld(page_deque_at(page, me) + DQ_BLK_GEN) & 1) != 0 { return false }
-    // Where hogs hold most tokens a ready stack would wait for one, while the host runs a thread that wakes at
-    // once. A few jobs may have such a thread.
+    (pool_ld(page_deque_at(page, me) + DQ_BLK_GEN) & 1) == 0
+}
+
+/// Whether a job had better wait on its thread. Where hogs hold most tokens a ready stack would wait for one, while
+/// the host runs a thread that wakes at once. A few jobs may have such a thread.
+@inline
+@overflow(wrap)
+priv fn stack_is_crowded_out(page: u64, lot: u64) -> bool {
     let target: u64 = pool_target_on(page);
-    pool_ld(lot + LOT_HOGS) * 4 < target * 3 || pool_ld(page + POOL_SPAWNED_OFF) >= 2 * target
+    pool_ld(lot + LOT_HOGS) * 4 >= target * 3 && pool_ld(page + POOL_SPAWNED_OFF) < 2 * target
 }
 
 /// The stack the running job left for itself to switch to ([[stack_keep]]), or `0`. Every [[POOL_INJ_POLL_TICK]]
@@ -524,17 +532,19 @@ priv fn stack_note_run(rec: u64) {
     let messages: u64 = std.num.max(tls_get(TLS_MESSAGES) - rt_load_u64(rec, SR_MESSAGES), 2);
     let most: u64 = std.num.min(messages * STACK_QUICK_NS, STACK_QUICK_MOST_NS);
     let took: u64 = std.rt.monotonic_ns() - since;
+    rt_store_u64(rec, SR_TOOK, took);
     // One slow run may be the host's doing.
     rt_store_u64(rec, SR_QUICK, if took < most { STACK_QUICK_LOOKS } else { sub_sat_u64(rt_load_u64(rec, SR_QUICK), 1) })
 }
 
-/// Takes the time as the job on `rec` goes on after a wait: always until it proves quick, then now and then.
+/// Takes the time as the job on `rec` goes on after a wait: at first always, then now and then, and less often once
+/// it proved quick.
 @inline
 @overflow(wrap)
 priv fn stack_note_start(rec: u64) {
     let runs: u64 = rt_load_u64(rec, SR_RUNS) + 1;
     rt_store_u64(rec, SR_RUNS, runs);
-    let looks: bool = rt_load_u64(rec, SR_QUICK) == 0 || runs % STACK_LOOK_EVERY == 0;
+    let looks: bool = runs % STACK_LOOK_EVERY == 0 || (rt_load_u64(rec, SR_QUICK) == 0 && (runs < STACK_LOOK_EVERY || runs % 4 == 0));
     rt_store_u64(rec, SR_SINCE, if looks { std.rt.monotonic_ns() } else { 0 });
     if looks { rt_store_u64(rec, SR_MESSAGES, tls_get(TLS_MESSAGES)) }
 }
@@ -758,6 +768,15 @@ priv fn stack_cancel_on(page: u64, rec: u64) {
 /// Wakes up to `n` stacks that wait on `addr`, oldest first, and returns how many. `told` is their [[SR_TOLD]].
 @overflow(wrap)
 priv fn stack_wake_on(page: u64, addr: u64, n: u64, told: u64) -> u64 {
+    let (first, _, woken): (u64, u64, u64) = stack_unpark(page, addr, n, told);
+    if first != 0 { stack_enqueue_chain(page, first) }
+    woken
+}
+
+/// The first and the last of the up to `n` stacks that wait on `addr`, linked by [[SR_CHAIN]], and how many: their
+/// wait is over, and the caller has to queue them.
+@overflow(wrap)
+priv fn stack_unpark(page: u64, addr: u64, n: u64, told: u64) -> (u64, u64, u64) {
     let b: u64 = lot_bucket(stack_lot(page), addr);
     let woken: u64 = 0;
     let first: u64 = 0;
@@ -777,8 +796,7 @@ priv fn stack_wake_on(page: u64, addr: u64, n: u64, told: u64) -> u64 {
         continue(next)
     }
     bucket_unlock(b, word - 2 * woken);
-    if first != 0 { stack_enqueue_chain(page, first) }
-    woken
+    (first, last, woken)
 }
 
 /// Takes `rec` out of bucket `b`, whose lock the caller holds and whose word it lowers.
@@ -931,6 +949,7 @@ priv fn stack_make(rec: u64, me: u64, again: bool) {
     rt_store_u64(rec, SR_QUICK, 0);
     rt_store_u64(rec, SR_SINCE, 0);
     rt_store_u64(rec, SR_RUNS, 0);
+    rt_store_u64(rec, SR_TOOK, std.u32.MAX.to_u64());
     for i: u64 in 0..22 { rt_store_u64(rec, SR_WORDS + i * 8, 0) }
     rt_store_u64(rec, SR_SCOPE, 0);
     rt_store_u64(rec, SR_ARENA, 0);

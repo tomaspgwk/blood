@@ -133,6 +133,7 @@ priv const POOL_HOOK_THREAD_EXIT: u64 = 3u64;
 priv const POOL_HOOK_WAIT: u64 = 4u64;
 priv const POOL_HOOK_WAKE: u64 = 5u64;
 priv const POOL_HOOK_CANCEL: u64 = 6u64;
+priv const POOL_HOOK_IO_WAIT: u64 = 7u64;
 
 /// Address of `@c_fn("blood_rt_pool_hook")`, stored strictly by [[pool_page]] before the `AcqRel`
 /// CAS publishing `ROOT_POOL_PAGE` (and by synthetic-page unit tests in `std/rt/sync_tests.blood`).
@@ -4397,6 +4398,8 @@ priv fn pool_rescue_loop(page: u64) {
         }
         let r_wait: u64 = pool_rescue_sleep_ns(page);
         let timers: u64 = stack_rescue_timers(page, std.rt.monotonic_ns());
+        let looks: u64 = io_rescue(page);
+        if looks != 0 && (timers == 0 || looks < timers) { timers = looks }
         if turns_any(page) && (timers == 0 || timers > POOL_PREEMPT_QUANTUM_NS) { timers = POOL_PREEMPT_QUANTUM_NS }
         if timers != 0 && (r_wait == 0 || timers < r_wait) { r_wait = timers }
         let wait_ns: u64 = if r_wait == 0 { cm_sleep } else if cm_sleep == 0 || r_wait < cm_sleep { r_wait } else { cm_sleep };
@@ -5043,7 +5046,7 @@ priv fn pool_any_parked_detached_on(page: u64) -> bool {
         let dead: u64 = std.rt.atomic_load_at<u64>(page_mask_word_at(page, POOL_DEAD_OFF, CH_DEAD_OFF, ci), std.sync.Ordering.Acquire);
         if (pk & det & (dead ^ 0xFFFF_FFFF_FFFF_FFFFu64)) != 0u64 { return true }
     }
-    false
+    io_any_sleeps(page)
 }
 
 /// Wakes every live deep-parked slot across all allocated chunks. Returns whether any was woken.
@@ -6260,6 +6263,13 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64, again: bool) {
                 if pool_p_over(page) { let _ = pool_p_release_on(page, slot) }
                 continue(0)
             }
+            let look: u64 = io_try(page, slot);
+            if look == IO_FOUND {
+                // The host may have taken the CPU of one that has such jobs queued.
+                if io_minds_others(page, slot) { let _ = pool_steal_one_random_on(page, slot, d, pool_ld(d + DQ_HELP), 0, true); }
+                continue(0)
+            }
+            if look == IO_NOTHING && io_rest(page, slot) { continue(0) }
             let io_yield: bool = pool_ioslot_should_yield_on(page, slot);
             let left: bool = io_yield || pool_crowded_on(page, slot);
             let searching: bool = if left { false } else { pool_search_try_enter_on(page, slot) };
@@ -8577,6 +8587,7 @@ priv fn pool_wake_parked_word_on(page: u64, ci: u64, mask: u64) -> bool {
 /// preferring lower chunks first so overflow carriers stay idle and can retire.
 @overflow(trap)
 priv fn pool_wake_parked_worker_on(page: u64, skip_slot: u64) -> bool {
+    if io_kick_idle(page) { return true }
     let nchunks: u64 = pool_chunk_count(page);
     for ci: u64 in 0u64..nchunks {
         let pk_ptr: u64 = page_mask_word_at(page, POOL_PARKED_OFF, CH_PARKED_OFF, ci);
@@ -8606,7 +8617,7 @@ priv fn pool_forward_wake_on(page: u64, me: u64) {
         if pk_ptr == 0u64 { continue }
         let pk: u64 = std.rt.atomic_load_at<u64>(pk_ptr, std.sync.Ordering.SeqCst);
         if pool_chunk_skip_mask(ci, pk, me) != 0u64 { break true }
-    } else { false };
+    } else { io_any_sleeps(page) };
     if !any_other || !pool_any_work_on(page) { return () }
     if pool_wake_parked_worker_on(page, me) { return () }
     if me != 0u64
@@ -10102,6 +10113,7 @@ pub fn pool_hook_entry(op: u64, page: u64, a: u64, b: u64, c: u64) -> u64 {
     if page == 0u64 { return 0u64 }
     if op == POOL_HOOK_WAIT { return if stack_wait_on(page, a, b.to_u32(), c) { 1u64 } else { 0u64 } }
     if op == POOL_HOOK_WAKE { return stack_wake_on(page, a, b, c) }
+    if op == POOL_HOOK_IO_WAIT { return if io_wait_on(page, a, b.to_u32(), c) { 1u64 } else { 0u64 } }
     if op == POOL_HOOK_ENTER {
         if b == 0u64 { return 0u64 }
         let kind: BlockKind = match a {
@@ -10428,8 +10440,11 @@ priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, i
         page_mask_word_at(page, POOL_PARKED_OFF, CH_PARKED_OFF, me >> 6u64)
     };
     let park_bit: u64 = me & 63u64;
+    // An idle worker waits for descriptors meanwhile, and is not marked as parked: a wake for it is one for any
+    // of those that do ([[io_kick]]).
+    let io: u64 = if live == 0 && me > 0 { io_lie_down(page, me) } else { 0 };
     if live != 0 { pool_wait_meta_set(d, live, cell, cap) }
-    if park_word != 0u64 { let _ = pool_mark_bit(park_word, park_bit, true) }
+    if io == 0 && park_word != 0u64 { let _ = pool_mark_bit(park_word, park_bit, true) }
     std.sync.fence(std.sync.Ordering.SeqCst);
     if me > 0u64 && pool_slot_holds_p_seqcst(page, me) { let _ = pool_p_release_on(page, me) }
     let over: bool = live != 0 && pool_waited(live, cell, cap);
@@ -10445,7 +10460,16 @@ priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, i
     if did_park {
         let rns: u64 = if live != 0 { pool_wait_slice_ns_on(page) } else { 0 };
         let wait_ns: u64 = if idle_ns != 0 && (rns == 0 || idle_ns < rns) { idle_ns } else { rns };
+        if io != 0 {
+            let woken: bool = io_sleep(page, io, me, wait_ns);
+            pool_unwind_note_wake(page);
+            return (woken, true, woken)
+        }
         if wait_ns == 0 { std.rt.park_u32(wake, seq) } else { park_u32_timeout(wake, seq, wait_ns) }
+    } else if io != 0 {
+        io_get_up(page, io, me);
+        pool_unwind_note_wake(page);
+        return (false, false, false)
     }
     let cleared_self: bool = if park_word != 0u64 { pool_mark_bit(park_word, park_bit, false) } else { true };
     pool_unwind_note_wake(page);
@@ -10804,7 +10828,7 @@ priv fn unwind_wake_all_any(page: u64, width: u64, skip_slot: u64) -> bool {
     let _ = std.rt.atomic_fetch_add_at<u32>(iw, 1, std.sync.Ordering.SeqCst);
     pool_unwind_note_wake(page);
     std.rt.wake_all_u32_raw(iw);
-    woke_any
+    io_kick_all(page) || woke_any
 }
 
 priv fn unwind_wake_all(page: u64, width: u64, skip_slot: u64) {
@@ -10824,7 +10848,7 @@ priv fn unwind_has_parked_detached(page: u64, width: u64, skip_slot: u64) -> boo
         let want: u64 = want0 & (dead ^ 0xFFFF_FFFF_FFFF_FFFFu64);
         if (std.rt.atomic_load_at<u64>(pk_ptr, std.sync.Ordering.SeqCst) & want) != 0u64 { return true }
     }
-    false
+    io_any_sleeps(page)
 }
 
 /// Wakes already-parked live detached carriers (excluding `skip_slot`) via [[unwind_wake_all_any]],
@@ -10967,7 +10991,7 @@ priv fn unwind_pool_quiesced_inner(
         let pk: u64 = std.rt.atomic_load_at<u64>(pka, std.sync.Ordering.SeqCst);
         let dpk: u64 = std.rt.atomic_load_at<u64>(page_mask_word_at(page, POOL_DEEP_PARKED_OFF, CH_DEEP_PARKED_OFF, ci), std.sync.Ordering.SeqCst);
         let dead: u64 = std.rt.atomic_load_at<u64>(page_mask_word_at(page, POOL_DEAD_OFF, CH_DEAD_OFF, ci), std.sync.Ordering.SeqCst);
-        if ((pk | dpk | dead) & want) != want { return false }
+        if ((pk | dpk | dead) & want) != want && !io_all_sleep(page, ci, want & ((pk | dpk | dead) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) { return false }
         if ci == 0u64 && mid_hook.0 != 0u64 {
             let _ = rt_try_run(mid_hook)
         }

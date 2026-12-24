@@ -326,6 +326,7 @@ pub fn std.os.close(move fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Err
             if std.os.target() is .Windows {
                 win_fd_close(raw)?
             } else {
+                std.rt.io_touch(raw, std.rt.IO_CLOSED)
                 provide { std.os.FdAtSys } { std.os.FdAtSys.close(raw)? };
                 ()
             }
@@ -337,7 +338,7 @@ pub fn std.os.close(move fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Err
 /// must hand it back with `std.os.from_raw` before it is closed.
 pub fn std.os.into_raw(move fd: std.os.Fd) -> i32 {
     match fd {
-        std.os.Fd { raw } => raw,
+        std.os.Fd { raw } => { std.rt.io_touch(raw, std.rt.IO_LENT); raw }
     }
 }
 

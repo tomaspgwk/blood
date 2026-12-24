@@ -60,7 +60,7 @@ priv fn linux_wait_mode(
 }
 
 /// Process-wide initial Linux wait mode, probed once and cached in `RtRoot`.
-priv fn linux_default_wait_mode() -> std.sys.LinuxWaitMode {
+pub fn linux_default_wait_mode() -> std.sys.LinuxWaitMode {
     if !std.os.linux() { return .Pwait2 }
     let tag = linux_wait_mode_cached({ =>
         if std.linux_syscall_probeable_live("epoll_pwait2") { 1 } else { 2 }

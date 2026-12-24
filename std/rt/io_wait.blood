@@ -1,0 +1,559 @@
+/// Jobs that wait for a descriptor without a thread.
+///
+/// The process has one epoll instance, opened at the first such wait. A descriptor joins it at its own first wait,
+/// edge-triggered and for both directions, and stays until it is closed: a later wait costs no system call. Every
+/// descriptor has an entry in a table, with one count per direction that goes up whenever the host says that the
+/// direction may be ready. A job reads the count, makes its call, and when that finds nothing ready it waits off its
+/// thread for as long as the count is the one it read.
+///
+/// Workers with nothing to do sleep in `epoll_wait` instead of on their own word ([[io_sleep]]), and the host wakes
+/// the one that went to sleep last. Whoever has work for a sleeper wakes some worker there, not a certain one
+/// ([[io_kick]]). A worker that runs out of jobs looks before it steals ([[io_try]]), and the rescue thread looks when
+/// no worker does ([[io_rescue]]).
+namespace std.rt;
+
+@target(os: "linux")
+priv shareable extern service IoSys {
+    fn epoll_create1(flags: i32) -> i32 = "epoll_create1";
+    fn eventfd(initval: u32, flags: i32) -> i32 = "eventfd";
+    fn close(fd: i32) -> i32 = "close";
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: u64) -> i32 = "epoll_ctl";
+    fn epoll_pwait2(nr: i64, ...ep: i64, events: u64, max: i64, timeout: u64, sigmask: u64, sigsetsize: u64) -> i64 = "syscall";
+    fn write(fd: i32, buf: u64, n: u64) -> i64 = "write";
+    fn errno() -> Option<std.ffi.Ptr<i32>> = "__errno_location";
+}
+
+/// The address of the reactor, `0` before it is wanted, or [[IO_REFUSED]].
+priv const LOT_IO: u64 = 384
+priv const IO_REFUSED: u64 = 1
+
+priv const IO_EPOLL: u64 = 0
+priv const IO_EVENT: u64 = 8
+/// The number one, for [[io_kick]] to write.
+priv const IO_ONE: u64 = 16
+/// How many workers sleep in `epoll_wait`, or are about to.
+priv const IO_ASLEEP: u64 = 128
+/// Wakes that no sleeper took yet (a `u32`).
+priv const IO_KICKS: u64 = 256
+/// `1` while a worker makes a look that does not wait (a `u32`).
+priv const IO_LOOKS: u64 = 384
+/// `1` once a worker asked the host since the rescue thread last cleared it, and while that thread comes back by
+/// itself.
+priv const IO_ASKED: u64 = 512
+priv const IO_WATCHED: u64 = 520
+priv const IO_ENTRIES: u64 = 4096
+priv const IO_ENTRY_BYTES: u64 = 64
+priv const IO_MAX_FDS: u64 = 1_048_576
+
+// A descriptor's entry, all `u32`: for reading and four bytes on for writing, how often the direction became ready
+// and how many jobs wait for it; the flags; how often the descriptor was closed.
+priv const IE_COUNT: u64 = 0
+priv const IE_WAITERS: u64 = 8
+priv const IE_STATE: u64 = 16
+priv const IE_GEN: u64 = 20
+/// What is known of the descriptor ([[IO_PLAIN]] and its siblings), and above that how often it was forgotten.
+priv const IE_MODE: u64 = 24
+/// `1` once the host reported more than plain readiness: an end, an error or urgent data.
+priv const IE_ENDED: u64 = 28
+/// One more than the count at which a call took all there was to read.
+priv const IE_DRY: u64 = 32
+priv const IO_WRITE: u64 = 4
+
+/// The epoll instance has the descriptor.
+priv const IE_LISTED: u32 = 1
+/// Code outside `std` owned the descriptor since: it may be another one now.
+priv const IE_LENT: u32 = 2
+/// The host cannot watch it.
+priv const IE_REFUSED: u32 = 4
+
+/// Slot fields, after those of `turns.blood`: `1` while the slot's worker sleeps in `epoll_wait`, and how many of its
+/// looks in a row found something, plus one, or `0` where it has no jobs of this kind.
+priv const LS_ASLEEP: u64 = 232
+priv const LS_IO_HOT: u64 = 240
+
+/// `EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP`, and `EPOLLOUT | EPOLLERR | EPOLLHUP`.
+priv const IO_IN: u32 = 0x201B
+priv const IO_OUT: u32 = 0x1C
+/// `EPOLLERR | EPOLLHUP`, which end a wait in either direction, and for everyone.
+priv const IO_BROKEN: u32 = 0x18
+/// `EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP`.
+priv const IO_LAST: u32 = 0x201A
+priv const IO_EDGE: u32 = 0x8000_0000
+/// `EPOLLIN | EPOLLPRI | EPOLLOUT | EPOLLRDHUP | EPOLLET`.
+priv const IO_WANTED: u32 = 0x8000_2007
+priv const EPOLL_ADD: i32 = 1
+priv const EPOLL_MOD: i32 = 3
+priv const IO_CLOEXEC: i32 = 0x8_0000
+priv const IO_NONBLOCK: i32 = 0x800
+/// The event's descriptor number for [[IO_EVENT]].
+priv const IO_KICK_FD: u32 = 0xFFFF_FFFF
+/// How many events one worker takes at a time. The rest is for others, who may be sooner.
+priv const IO_BATCH: u64 = 16
+/// x86-64 packs an event: what happened, then the two words [[io_list]] gave.
+priv const IO_EVENT_BYTES: u64 = 12
+priv const IO_WATCH_NS: u64 = 2_000_000
+/// How much work for one worker is worth waking another.
+priv const IO_SHARE_NS: u64 = 20_000
+/// How long a worker that just had jobs of this kind sleeps before it tidies up for a longer sleep.
+priv const IO_REST_NS: u64 = 2_000_000
+
+/// Answers of [[io_try]]: nobody looked, no job came of it, or one did.
+priv const IO_NO_LOOK: u64 = 0
+priv const IO_NOTHING: u64 = 1
+priv const IO_FOUND: u64 = 2
+
+/// Calls that read wait, and for as long as it takes; the same for those that write, one bit on.
+pub const IO_PLAIN: u32 = 1
+/// Somebody asked whether [[IO_TCP]] holds: a TCP socket whose data no other protocol of the host takes apart. A read
+/// from it that comes back short left nothing.
+pub const IO_KIND_ASKED: u32 = 4
+pub const IO_TCP: u32 = 8
+priv const IO_KNOWN: u32 = 15
+
+/// What [[io_touch]] is told: the descriptor is about to be closed, code outside `std` is about to own it or to know
+/// its number, or its mode has just changed.
+pub const IO_CLOSED: u32 = 0
+pub const IO_LENT: u32 = 1
+pub const IO_SHOWN: u32 = 2
+pub const IO_MODE: u32 = 3
+
+@repr(C) @interior_mut priv struct IoEvent { words: [u32; 4] = [0; 4] }
+priv fn io_event_addr(e: IoEvent) -> u64 = @intrinsic("atomic_addr");
+/// The time limit of one `epoll_pwait2`, and the events it answers.
+@repr(C) @interior_mut priv struct IoBatch { limit: [u64; 2] = [0; 2], events: [u32; 48] = [0; 48] }
+priv fn io_batch_addr(e: IoBatch) -> u64 = @intrinsic("atomic_addr");
+
+@inline
+priv fn pool_ld_seqcst(a: u64) -> u64 { std.rt.atomic_load_at<u64>(a, std.sync.Ordering.SeqCst) }
+
+@inline
+priv fn io_ld(a: u64, order: std.sync.Ordering) -> u32 { std.rt.atomic_load_at<u32>(a, order) }
+
+/// The entry of `fd`, or `0` before the first wait for any descriptor. It stays where it is.
+@inline
+@overflow(wrap)
+pub fn io_entry(fd: i32) -> u64 {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0 || fd < 0 { return 0 }
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    let io: u64 = if page == 0 { 0 } else { io_of(page) };
+    let n: u64 = fd.to_u64();
+    if io == 0 || n >= IO_MAX_FDS { 0 } else { io + IO_ENTRIES + n * IO_ENTRY_BYTES }
+}
+
+/// How often descriptor `e`, an [[io_entry]], became ready to be read, or written with `write`, as far as anybody was
+/// told. Read it before the call that may find nothing ready, and hand it to [[io_wait]] then.
+@inline
+@overflow(wrap)
+pub fn io_count(e: u64, write: bool) -> u32 {
+    if e == 0 { 0 } else { io_ld(e + io_side(write), std.sync.Ordering.Acquire) }
+}
+
+/// Waits off the thread until `fd` may be ready although `count` said it is not, or until the clock passes `end_ns`
+/// (`0`: never). `false`, and no time passed, where the job has to keep its thread. After `true` make the call again,
+/// also when the time is up, and if that call does its work say so with [[io_pass]].
+@inline
+@overflow(wrap)
+pub fn io_wait(fd: i32, write: bool, count: u32, end_ns: u64) -> bool {
+    if fd < 0 || !stack_can_wait() { return false }
+    stack_hook(POOL_HOOK_IO_WAIT, fd.to_u64() | (io_side(write) << 32), count.to_u64(), end_ns) != 0
+}
+
+/// Lets the next job that waits for `e` have a look, since one wake may stand for more than the caller used up.
+@inline
+@overflow(wrap)
+pub fn io_pass(e: u64, write: bool) {
+    if e == 0 || io_ld(e + io_side(write) + IE_WAITERS, std.sync.Ordering.SeqCst) == 0 { return () }
+    let _ = stack_hook(POOL_HOOK_WAKE, e + io_side(write), 1, 0);
+}
+
+/// What is known of `e`, in [[IO_PLAIN]] and its siblings. [[io_mode_learn]] wants it back.
+@inline
+@overflow(wrap)
+pub fn io_mode(e: u64) -> u32 {
+    if e == 0 { 0 } else { io_ld(e + IE_MODE, std.sync.Ordering.Acquire) }
+}
+
+/// Notes that `more` holds for `e` too, unless something may have changed since [[io_mode]] gave `mode`.
+@overflow(wrap)
+pub fn io_mode_learn(e: u64, mode: u32, more: u32) {
+    if e == 0 || (mode & more) == more { return () }
+    let _ = std.rt.atomic_cas_at<u32>(e + IE_MODE, mode, mode | more, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed);
+}
+
+/// Notes that a read begun at `count` took less than it had room for. On a TCP socket it left nothing, so the next
+/// one need not try before it waits ([[io_is_dry]]).
+@inline
+@overflow(wrap)
+pub fn io_took_all(e: u64, count: u32) {
+    if e == 0 || (io_ld(e + IE_MODE, std.sync.Ordering.Relaxed) & IO_TCP) == 0 { return () }
+    std.rt.atomic_store_at<u32>(e + IE_DRY, count + 1, std.sync.Ordering.Relaxed)
+}
+
+/// Whether a read of `e` would find nothing, as far as `count` tells.
+@inline
+@overflow(wrap)
+pub fn io_is_dry(e: u64, count: u32) -> bool {
+    e != 0 && io_ld(e + IE_DRY, std.sync.Ordering.Relaxed) == count + 1 && io_ld(e + IE_ENDED, std.sync.Ordering.Relaxed) == 0
+        && (io_ld(e + IE_MODE, std.sync.Ordering.Relaxed) & IO_TCP) != 0
+}
+
+/// Has the runtime forget what it knows of `fd` and `what` puts in doubt.
+@overflow(wrap)
+pub fn io_touch(fd: i32, what: u32) {
+    let e: u64 = io_entry(fd);
+    if e == 0 { return () }
+    if what != IO_SHOWN || (io_ld(e + IE_MODE, std.sync.Ordering.Relaxed) & IO_KNOWN) != 0 { io_forget_mode(e) }
+    let state: u32 = io_ld(e + IE_STATE, std.sync.Ordering.Relaxed);
+    if state == 0 || what >= IO_SHOWN { return () }
+    if what == IO_LENT {
+        std.rt.atomic_store_at<u32>(e + IE_STATE, if state == IE_REFUSED { 0 } else { state | IE_LENT }, std.sync.Ordering.Release);
+        return ()
+    }
+    let _ = std.rt.atomic_fetch_add_at<u32>(e + IE_GEN, 1, std.sync.Ordering.SeqCst);
+    std.rt.atomic_store_at<u32>(e + IE_ENDED, 0, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(e + IE_DRY, 0, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(e + IE_STATE, 0, std.sync.Ordering.Release)
+}
+
+@overflow(wrap)
+priv fn io_forget_mode(e: u64) {
+    loop {
+        let m: u32 = io_ld(e + IE_MODE, std.sync.Ordering.Relaxed);
+        if std.rt.atomic_cas_at<u32>(e + IE_MODE, m, (m | IO_KNOWN) + 1, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed).1 { break }
+    }
+}
+
+@inline(always)
+priv fn io_side(write: bool) -> u64 { if write { IO_WRITE } else { 0 } }
+
+/// The reactor of `page`, or `0`.
+@inline
+@overflow(wrap)
+priv fn io_of(page: u64) -> u64 {
+    let lot: u64 = stack_lot(page);
+    if lot == 0 { return 0 }
+    let io: u64 = std.rt.atomic_load_at<u64>(lot + LOT_IO, std.sync.Ordering.Acquire);
+    if io == IO_REFUSED { 0 } else { io }
+}
+
+/// [[io_wait]] on the pool's page, with the direction above the descriptor in `what`.
+@overflow(wrap)
+priv fn io_wait_on(page: u64, what: u64, count: u32, end_ns: u64) -> bool {
+    let fd: u64 = what & 0xFFFF_FFFF;
+    let lot: u64 = stack_lot(page);
+    let io: u64 = if lot == 0 || fd >= IO_MAX_FDS { 0 } else { io_open(lot) };
+    if io == 0 { return false }
+    let e: u64 = io + IO_ENTRIES + fd * IO_ENTRY_BYTES;
+    let at: u64 = e + (what >> 32);
+    let state: u32 = io_ld(e + IE_STATE, std.sync.Ordering.Acquire);
+    let seen: u32 = count;
+    if state != IE_LISTED {
+        // The host reports at once what is ready as it lists the descriptor.
+        seen = io_ld(at, std.sync.Ordering.Acquire);
+        if state == IE_REFUSED || !io_list(io, e, fd, state) { return false }
+    }
+    if io_ld(at, std.sync.Ordering.Acquire) != seen { return true }
+    let _ = std.rt.atomic_fetch_add_at<u32>(at + IE_WAITERS, 1, std.sync.Ordering.SeqCst);
+    let hot: u64 = lot_slot(lot, rt_load_u64(tls_get(TLS_STACK), SR_SLOT)) + LS_IO_HOT;
+    if pool_ld(hot) == 0 { pool_st(hot, 1) }
+    let waited: bool = stack_wait_on(page, at, seen, end_ns);
+    let _ = std.rt.atomic_fetch_sub_at<u32>(at + IE_WAITERS, 1, std.sync.Ordering.SeqCst);
+    waited
+}
+
+/// Has the epoll instance watch `fd`, or look at it again where it may have it already.
+@cold
+@overflow(wrap)
+priv fn io_list(io: u64, e: u64, fd: u64, state: u32) -> bool {
+    if std.os.target_os() != 0u8 { return false }
+    let ev = IoEvent {};
+    let a: u64 = io_event_addr(ev);
+    std.rt.atomic_store_at<u32>(a, IO_WANTED, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(a + 4, fd.to_u32(), std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(a + 8, io_ld(e + IE_GEN, std.sync.Ordering.Acquire), std.sync.Ordering.Relaxed);
+    let op: i32 = if state == 0 { EPOLL_ADD } else { EPOLL_MOD };
+    let ok: bool = loop (tries: u64 = 0) {
+        if provide { IoSys } { IoSys.epoll_ctl(rt_load_u64(io, IO_EPOLL).to_i32(), op, fd.to_i32(), a) } == 0 { break true }
+        let code: i32 = io_errno();
+        if code == std.os.EPERM { std.rt.atomic_store_at<u32>(e + IE_STATE, IE_REFUSED, std.sync.Ordering.Release) }
+        if tries == 2 || (code != std.os.EEXIST && code != std.os.ENOENT) { break false }
+        op = if code == std.os.EEXIST { EPOLL_MOD } else { EPOLL_ADD };
+        continue(tries + 1)
+    };
+    let _ = std.u64.black_box(a);
+    if ok { std.rt.atomic_store_at<u32>(e + IE_STATE, IE_LISTED, std.sync.Ordering.Release) }
+    ok
+}
+
+priv fn io_errno() -> i32 {
+    if std.os.target_os() != 0u8 { return 0 }
+    match provide { IoSys } { IoSys.errno() } {
+        Option.Some(p) => std.rt.atomic_load_at<i32>(p.addr, std.sync.Ordering.Relaxed),
+        Option.None => 0,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn io_open(lot: u64) -> u64 {
+    let have: u64 = std.rt.atomic_load_at<u64>(lot + LOT_IO, std.sync.Ordering.Acquire);
+    if have == 0 { io_open_new(lot) } else if have == IO_REFUSED { 0 } else { have }
+}
+
+@cold
+@overflow(wrap)
+priv fn io_open_new(lot: u64) -> u64 {
+    if std.os.target_os() != 0u8 { return 0 }
+    let bytes: u64 = IO_ENTRIES + IO_MAX_FDS * IO_ENTRY_BYTES;
+    let got: u64 = stack_map(bytes);
+    let ep: i32 = provide { IoSys } { IoSys.epoll_create1(IO_CLOEXEC) };
+    let event: i32 = provide { IoSys } { IoSys.eventfd(0, IO_CLOEXEC | IO_NONBLOCK) };
+    let ok: bool = got != 0 && ep >= 0 && event >= 0 && std.sys.linux_default_wait_mode() is .Pwait2 && {
+        rt_store_u64(got, IO_EPOLL, ep.to_u64());
+        rt_store_u64(got, IO_EVENT, event.to_u64());
+        rt_store_u64(got, IO_ONE, 1);
+        let ev = IoEvent {};
+        let a: u64 = io_event_addr(ev);
+        std.rt.atomic_store_at<u32>(a, IO_EDGE | 1, std.sync.Ordering.Relaxed);
+        std.rt.atomic_store_at<u32>(a + 4, IO_KICK_FD, std.sync.Ordering.Relaxed);
+        let listed: bool = provide { IoSys } { IoSys.epoll_ctl(ep, EPOLL_ADD, event, a) } == 0;
+        let _ = std.u64.black_box(a);
+        // Not every host has the call that waits in nanoseconds.
+        let b = IoBatch {};
+        listed && io_ask(got, io_batch_addr(b), 0) == 0
+    };
+    let mine: u64 = if ok { got } else { IO_REFUSED };
+    let (old, won): (u64, bool) = std.rt.atomic_cas_at<u64>(lot + LOT_IO, 0, mine, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire);
+    if ok && won { return got }
+    if got != 0 { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(got, bytes) }; }
+    if ep >= 0 { let _ = provide { IoSys } { IoSys.close(ep) }; }
+    if event >= 0 { let _ = provide { IoSys } { IoSys.close(event) }; }
+    if won || old == IO_REFUSED { 0 } else { old }
+}
+
+/// Asks the host for events, into the [[IoBatch]] at `b`, waiting for at most `ns` nanoseconds (`std.u64.MAX`: for as
+/// long as it takes). Returns how many came, or less than `0`.
+@inline
+@overflow(wrap)
+priv fn io_ask(io: u64, b: u64, ns: u64) -> i64 {
+    if std.os.target_os() != 0u8 { return 0 }
+    rt_store_u64(b, 0, ns / 1_000_000_000);
+    rt_store_u64(b, 8, ns % 1_000_000_000);
+    provide { IoSys } {
+        IoSys.epoll_pwait2(441, rt_load_u64(io, IO_EPOLL).to_i64(), b + 16, IO_BATCH.to_i64(), if ns == std.u64.MAX { 0 } else { b }, 0, 8)
+    }
+}
+
+/// Queues the jobs that wait for what the `n` events at `events` say, for the worker of slot `me` or, with
+/// [[POOL_MAX_SLOTS]], for whoever comes first. Returns how many. `idle`: the caller has nothing else to do.
+@overflow(wrap)
+priv fn io_take(page: u64, io: u64, me: u64, events: u64, n: i64, idle: bool) -> u64 {
+    if n <= 0 { return 0 }
+    if pool_ld(io + IO_ASKED) == 0 { pool_st(io + IO_ASKED, 1) }
+    let first: u64 = 0;
+    let got: u64 = 0;
+    let work: u64 = 0;
+    let kicked: bool = false;
+    for i: u64 in 0..n.to_u64() {
+        let ev: u64 = events + i * IO_EVENT_BYTES;
+        let what: u32 = io_ld(ev, std.sync.Ordering.Relaxed);
+        let fd: u32 = io_ld(ev + 4, std.sync.Ordering.Relaxed);
+        if fd == IO_KICK_FD { kicked = true; continue }
+        let e: u64 = io + IO_ENTRIES + fd.to_u64() * IO_ENTRY_BYTES;
+        if io_ld(e + IE_GEN, std.sync.Ordering.Acquire) != io_ld(ev + 8, std.sync.Ordering.Relaxed) { continue }
+        // Known before the count changes, so that no job waits for more after the last thing there was.
+        if (what & IO_LAST) != 0 { std.rt.atomic_store_at<u32>(e + IE_ENDED, 1, std.sync.Ordering.Release) }
+        let most: u64 = if (what & IO_BROKEN) != 0 { std.u64.MAX } else { 1 };
+        for side: u64 in 0..2 {
+            if (what & (if side == 0 { IO_IN } else { IO_OUT })) == 0 { continue }
+            let at: u64 = e + side * IO_WRITE;
+            // Either this sees the waiter counted, or that one sees the count changed before it waits.
+            let _ = std.rt.atomic_fetch_add_at<u32>(at, 1, std.sync.Ordering.SeqCst);
+            if io_ld(at + IE_WAITERS, std.sync.Ordering.SeqCst) == 0 { continue }
+            let (a, z, k): (u64, u64, u64) = stack_unpark(page, at, most, 0);
+            if k == 0 { continue }
+            // The last one queued is the first one its own worker takes.
+            rt_store_u64(z, SR_CHAIN, first);
+            first = a;
+            got = got + k;
+            work = work + if k == 1 { rt_load_u64(a, SR_TOOK) } else { IO_SHARE_NS }
+        }
+    }
+    if got != 0 && idle && (got == 1 || work < IO_SHARE_NS) && pool_p_free(page) != 0 {
+        // Done sooner than another worker would be up.
+        loop (rec: u64 = first) {
+            if rec == 0 { break }
+            let next: u64 = rt_load_u64(rec, SR_CHAIN);
+            if !stack_push_own(page, me, rec) { stack_inject(page, rec) }
+            continue(next)
+        }
+    } else if got != 0 {
+        stack_enqueue_chain(page, first)
+    }
+    if kicked { io_kicked(io, idle && got == 0) }
+    got
+}
+
+/// Wakes some worker that sleeps in `epoll_wait`, if any does.
+@overflow(wrap)
+priv fn io_kick_idle(page: u64) -> bool {
+    let io: u64 = io_of(page);
+    if io == 0 || pool_ld_seqcst(io + IO_ASLEEP) <= io_ld(io + IO_KICKS, std.sync.Ordering.Relaxed).to_u64() { return false }
+    pool_unwind_note_wake(page);
+    io_kick(io, 1);
+    true
+}
+
+/// Wakes every worker that sleeps in `epoll_wait`. Whether any did.
+@overflow(wrap)
+priv fn io_kick_all(page: u64) -> bool {
+    let io: u64 = io_of(page);
+    let n: u64 = if io == 0 { 0 } else { pool_ld_seqcst(io + IO_ASLEEP) };
+    if n == 0 { return false }
+    pool_unwind_note_wake(page);
+    io_kick(io, n.to_u32());
+    true
+}
+
+/// Whether any worker sleeps in `epoll_wait`.
+@inline
+@overflow(wrap)
+priv fn io_any_sleeps(page: u64) -> bool {
+    let io: u64 = io_of(page);
+    io != 0 && pool_ld_seqcst(io + IO_ASLEEP) != 0
+}
+
+@overflow(wrap)
+priv fn io_kick(io: u64, n: u32) {
+    if std.rt.atomic_fetch_add_at<u32>(io + IO_KICKS, n, std.sync.Ordering.SeqCst) != 0 || std.os.target_os() != 0u8 { return () }
+    let _ = provide { IoSys } { IoSys.write(rt_load_u64(io, IO_EVENT).to_i32(), io + IO_ONE, 8) };
+}
+
+/// The caller took the event of [[io_kick]]: passes on the wakes that were not meant for one worker, `mine` if the
+/// caller is it.
+@overflow(wrap)
+priv fn io_kicked(io: u64, mine: bool) {
+    let n: u32 = std.rt.atomic_swap_at<u32>(io + IO_KICKS, 0, std.sync.Ordering.SeqCst);
+    let left: u32 = if mine && n != 0 { n - 1 } else { n };
+    if left != 0 && pool_ld_seqcst(io + IO_ASLEEP) != 0 { io_kick(io, left) }
+}
+
+/// Announces that slot `me`'s worker is going to sleep in `epoll_wait`, and returns the reactor. A fence and a last
+/// look for work have to follow, then [[io_sleep]] or [[io_get_up]]. `0` where it has to sleep on its own word: there
+/// is no reactor, or as many sleep there as could go on with a job. One more would only take events from those who
+/// can use them.
+@overflow(wrap)
+priv fn io_lie_down(page: u64, me: u64) -> u64 {
+    let io: u64 = io_of(page);
+    if io == 0 { return 0 }
+    if std.rt.atomic_fetch_add_at<u64>(io + IO_ASLEEP, 1, std.sync.Ordering.SeqCst) >= pool_p_free(page) {
+        let _ = std.rt.atomic_fetch_sub_at<u64>(io + IO_ASLEEP, 1, std.sync.Ordering.SeqCst);
+        return 0
+    }
+    pool_st(lot_slot(stack_lot(page), me) + LS_ASLEEP, 1);
+    io
+}
+
+@overflow(wrap)
+priv fn io_get_up(page: u64, io: u64, me: u64) {
+    let had: u64 = std.rt.atomic_fetch_sub_at<u64>(io + IO_ASLEEP, 1, std.sync.Ordering.SeqCst);
+    pool_st(lot_slot(stack_lot(page), me) + LS_ASLEEP, 0);
+    if had != 1 { return () }
+    // Nobody listens now. A worker that sleeps on its own word could, and the rescue thread does now and then.
+    if pool_p_free(page) > 1 { let _ = pool_wake_parked_worker_on(page, me); }
+    if pool_ld(io + IO_WATCHED) == 0 {
+        std.rt.atomic_store_at<u64>(io + IO_WATCHED, 1, std.sync.Ordering.SeqCst);
+        pool_rescue_wake_from_peer(page)
+    }
+}
+
+/// Whether the workers of all `slots`, a mask of chunk `ci`, sleep in `epoll_wait`.
+@overflow(wrap)
+priv fn io_all_sleep(page: u64, ci: u64, slots: u64) -> bool {
+    if io_of(page) == 0 { return false }
+    let lot: u64 = stack_lot(page);
+    loop (rem: u64 = slots) {
+        if rem == 0 { break true }
+        if pool_ld_seqcst(lot_slot(lot, (ci << 6) + rem.trailing_zeros()) + LS_ASLEEP) == 0 { break false }
+        continue(rem & (rem - 1))
+    }
+}
+
+/// Sleeps in `epoll_wait` for at most `ns` nanoseconds (`0`: no limit), and queues the jobs whose wait ended. Whether
+/// anything woke it.
+@overflow(wrap)
+priv fn io_sleep(page: u64, io: u64, me: u64, ns: u64) -> bool {
+    let b = IoBatch {};
+    let a: u64 = io_batch_addr(b);
+    let n: i64 = io_ask(io, a, if ns == 0 { std.u64.MAX } else { ns });
+    io_get_up(page, io, me);
+    let got: u64 = io_take(page, io, me, a + 16, n, true);
+    let _ = std.u64.black_box(a);
+    if got != 0 { pool_st(lot_slot(stack_lot(page), me) + LS_IO_HOT, 1) }
+    n > 0
+}
+
+/// A look without waiting, for slot `me`'s worker with no job of its own left.
+@inline
+@overflow(wrap)
+priv fn io_try(page: u64, me: u64) -> u64 {
+    let io: u64 = io_of(page);
+    if io == 0 || pool_ld(lot_slot(stack_lot(page), me) + LS_IO_HOT) == 0 { return IO_NO_LOOK }
+    if io_look(page, io, me) { IO_FOUND } else { IO_NOTHING }
+}
+
+/// Goes straight to a short sleep in `epoll_wait` where no job is queued anywhere: a worker whose jobs wait for
+/// descriptors gains nothing from a search. Whether it did.
+@overflow(wrap)
+priv fn io_rest(page: u64, me: u64) -> bool {
+    if pool_any_work_on(page) || me >= pool_ld(page + POOL_WIDTH_OFF) || pool_search_leave_on(page, me) { return false }
+    let soonest: u64 = stack_soonest(page, me);
+    let left: u64 = if soonest == 0 { IO_REST_NS } else { sub_sat_u64(soonest, std.rt.monotonic_ns()) };
+    let _ = pool_p_release_on(page, me);
+    turn_give_back(page);
+    if left != 0 { let _ = pool_park_inner_on(page, me, 0, 0, 0, std.num.min(left, IO_REST_NS)); }
+    true
+}
+
+@overflow(wrap)
+priv fn io_look(page: u64, io: u64, me: u64) -> bool {
+    if io_ld(io + IO_LOOKS, std.sync.Ordering.Relaxed) != 0
+        || std.rt.atomic_swap_at<u32>(io + IO_LOOKS, 1, std.sync.Ordering.Acquire) != 0 { return false }
+    let b = IoBatch {};
+    let a: u64 = io_batch_addr(b);
+    let n: i64 = io_ask(io, a, 0);
+    std.rt.atomic_store_at<u32>(io + IO_LOOKS, 0, std.sync.Ordering.Release);
+    let got: u64 = io_take(page, io, me, a + 16, n, me < POOL_MAX_SLOTS);
+    let _ = std.u64.black_box(a);
+    if me < POOL_MAX_SLOTS {
+        let hot: u64 = lot_slot(stack_lot(page), me) + LS_IO_HOT;
+        pool_st(hot, if got != 0 { pool_ld(hot) + 1 } else { 0 })
+    }
+    got != 0
+}
+
+/// Whether slot `me`'s worker, whose look found something, is to take a job from another first this time.
+@inline
+@overflow(wrap)
+priv fn io_minds_others(page: u64, me: u64) -> bool { (pool_ld(lot_slot(stack_lot(page), me) + LS_IO_HOT) & 3) == 0 }
+
+/// The rescue thread's part: looks when no worker did for a while, because all of them compute. Returns how long
+/// until it has to come back, or `0` for not before a worker asks for it.
+@overflow(wrap)
+priv fn io_rescue(page: u64) -> u64 {
+    let io: u64 = io_of(page);
+    if io == 0 || pool_ld(io + IO_WATCHED) == 0 { return 0 }
+    let asked: bool = std.rt.atomic_swap_at<u64>(io + IO_ASKED, 0, std.sync.Ordering.Relaxed) != 0;
+    if pool_ld_seqcst(io + IO_ASLEEP) == 0 {
+        if !asked { let _ = io_look(page, io, POOL_MAX_SLOTS); }
+        return IO_WATCH_NS
+    }
+    if asked { return IO_WATCH_NS }
+    std.rt.atomic_store_at<u64>(io + IO_WATCHED, 0, std.sync.Ordering.SeqCst);
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    if pool_ld_seqcst(io + IO_ASLEEP) != 0 { return 0 }
+    std.rt.atomic_store_at<u64>(io + IO_WATCHED, 1, std.sync.Ordering.SeqCst);
+    IO_WATCH_NS
+}
+
+namespace std;
