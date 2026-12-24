@@ -198,7 +198,7 @@ pub fn call_closure_arg(env: Env, mut s: State, r: Request, t: Target, mut inf: 
     let inner = child_scoped(r, c.body, move scope, Mode.Check { expected: result, origin: ExpectOrigin.CallbackResult { site: site(c.body) } })
     if parallel {
         // The worker inherits cancellation, never a lexical right to fork on the caller's frame.
-        let local_scope = [b.clone() for b in inner.scope if b.name != "@conc:scope"]
+        let local_scope = [b.clone() for b in inner.scope if !conc_binding(b)]
         inner.scope = local_scope
     }
     if no_ambient {

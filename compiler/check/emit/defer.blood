@@ -136,6 +136,12 @@ pub fn CfgBuilder.abort_defer(mut b: CfgBuilder, move scope: DeferScope) {
 }
 /// Ends a `defer`'s action that cannot fail: end_cleanup, run on every way out.
 pub fn CfgBuilder.end_defer(mut b: CfgBuilder, move scope: DeferScope) -> DeferId fails { blood.Unsupported } { b.end_cleanup(scope, blood.DeferKind.Always, false)? }
+/// Ends a cleanup that the checker wrote itself and that waits for nothing an interrupt could end, so its copies
+/// need no interrupt mask.
+pub fn CfgBuilder.end_plain_cleanup(mut b: CfgBuilder, move scope: DeferScope) fails { blood.Unsupported } {
+    let id = b.end_defer(move scope)?
+    b.defers[id.raw.to_u64()].plain = true
+}
 /// Ends a cleanup's action, falling through by Term.Return, and puts it in scope: every way out
 /// of the scope from here that `kind` runs on gets a copy of it (defer_run). `may_fail`: the
 /// checker's row for the action names a failure (DeferTemplate.may_fail).
@@ -357,7 +363,7 @@ pub fn CfgBuilder.splice_defer(mut b: CfgBuilder, env: blood.Sigs, tpl: DeferTem
     }
     let saved_span = b.span
     b.span = expansion.span
-    let mask = !b.g.header.signal_safe
+    let mask = !b.g.header.signal_safe && !tpl.plain
     let i32_ty: blood.TyId = if mask { b.unwind_i32_ty() } else { blood.Ordinal.of(0) }
     let unit_ty: blood.TyId = if mask { b.unwind_unit_ty() } else { blood.Ordinal.of(0) }
     let uw_prev: blood.cfg.TempId = if mask {

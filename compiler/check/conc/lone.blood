@@ -1,0 +1,151 @@
+namespace blood.check;
+
+/// A part of a scope body still to look at. `in_loop`: a loop inside the body holds it, so its `break` and
+/// `continue` stay inside. `own_scope`: an inner `scope`, `all` or `race` holds it, whose forks are its own.
+/// `in_closure`: a closure holds it.
+@derive(Copy)
+priv struct LonePart { id: u64, in_loop: bool = false, own_scope: bool = false, in_closure: bool = false }
+
+/// Whether scope body `root` forks one task with a `let`, joins it, and has no other way out in between: no
+/// `return`, no failure, no `defer`, no block that could leave through it. The task is linear, so a body that only
+/// ever joins it has joined it at the end. Nor does it name the scope's token or the task otherwise, so nobody can
+/// cancel the scope, and it can go without a cancel cell and a context of its own ([[conc_lone_scope]]). It joins
+/// the task outside every inner scope, so under the token that it was forked under.
+priv fn c_lone(env: Env, root: std.meta.Expr) -> bool {
+    loop (at: std.meta.Expr = root) {
+        if at.id >= env.d.exprs.len() { break false }
+        match env.d.exprs[at.id] {
+            std.meta.ExprNode.Let { value, name, body, .. } => {
+                if value.id < env.d.exprs.len() && env.d.exprs[value.id] is std.meta.ExprNode.Fork { .. } {
+                    break c_lone_part(env, body, name)
+                }
+                if !c_lone_part(env, value, "") { break false }
+                continue(body)
+            }
+            std.meta.ExprNode.Block { stmts, has_tail: true, tail } => {
+                for st in stmts { if !c_lone_part(env, st, "") { return false } }
+                continue(tail)
+            }
+            _ => break false
+        }
+    }
+}
+
+/// Whether nothing in `root` leaves the scope body around it, forks into that scope, names its token, or uses the
+/// task `task` (`""`: there is none yet) other than to join it.
+priv fn c_lone_part(env: Env, root: std.meta.Expr, task: str) -> bool {
+    let n = env.d.exprs.len()
+    let seen: Set<u64> = Set.new()
+    let work: Vec<LonePart> = [LonePart { id: root.id }]
+    while work.len() != 0 {
+        let at = work.pop() ?? break
+        if at.id >= n { return false }
+        if !seen.insert(at.id) { continue }
+        match env.d.exprs[at.id] {
+            std.meta.ExprNode.Local { name } => if name == task { return false }
+            std.meta.ExprNode.Lit { .. }
+            | std.meta.ExprNode.Def { .. }
+            | std.meta.ExprNode.Unit
+            | std.meta.ExprNode.Bool { .. }
+            | std.meta.ExprNode.Int { .. }
+            | std.meta.ExprNode.Uint { .. }
+            | std.meta.ExprNode.LitU64 { .. }
+            | std.meta.ExprNode.LitI64 { .. }
+            | std.meta.ExprNode.Str { .. }
+            | std.meta.ExprNode.Param { .. } => ()
+            std.meta.ExprNode.Break { .. } | std.meta.ExprNode.Recur { .. } => {
+                if !at.in_loop { return false }
+                c_lone_children(env, at, mut work)
+            }
+            std.meta.ExprNode.TailLoop { .. } | std.meta.ExprNode.For { .. } => c_lone_children(env, LonePart { in_loop: true, ..at }, mut work)
+            std.meta.ExprNode.Closure { .. } => c_lone_children(env, LonePart { in_loop: false, in_closure: true, ..at }, mut work)
+            std.meta.ExprNode.Scope { .. } | std.meta.ExprNode.All { .. } | std.meta.ExprNode.Race { .. } => {
+                c_lone_children(env, LonePart { own_scope: true, ..at }, mut work)
+            }
+            std.meta.ExprNode.Fork { .. } => {
+                if !at.own_scope { return false }
+                c_lone_children(env, at, mut work)
+            }
+            std.meta.ExprNode.Call { callee, type_args, has_member, member, args } => {
+                let dot = open_dot(env.open, at.id.to_u32())
+                let named: str = match dot { .Some(m) => m, .None => if has_member { member.clone() } else { "" } }
+                if task != "" && args.len() == 1 && c_lone_is(env, args[0].value, task)
+                    && (named == "join_ok" || named == "join" || (named == "" && c_joins(env, callee)))
+                {
+                    if at.in_closure || at.in_loop || at.own_scope { return false }
+                    continue
+                }
+                if args.len() == 0 && type_args.len() == 0 {
+                    // As in [[c_body_needs_scope]]: any of these may be `scope_token`.
+                    if has_member || dot is .Some(_) { return false }
+                    let hit = try { is_scope_token_target(env, sig_type_path(env.d, env.sigs, callee)?) } catch { blood.Unsupported { .. } => true }
+                    if hit { return false }
+                }
+                c_lone_children(env, at, mut work)
+            }
+            std.meta.ExprNode.Unary { .. }
+            | std.meta.ExprNode.Binary { .. }
+            | std.meta.ExprNode.Let { .. }
+            | std.meta.ExprNode.Assign { .. }
+            | std.meta.ExprNode.Block { .. }
+            | std.meta.ExprNode.If { .. }
+            | std.meta.ExprNode.Match { .. }
+            | std.meta.ExprNode.StructInit { .. }
+            | std.meta.ExprNode.EnumInit { .. }
+            | std.meta.ExprNode.StructUpdate { .. }
+            | std.meta.ExprNode.Field { .. }
+            | std.meta.ExprNode.Index { .. }
+            | std.meta.ExprNode.Tuple { .. }
+            | std.meta.ExprNode.ByteSlice { .. }
+            | std.meta.ExprNode.ArrayRepeat { .. }
+            | std.meta.ExprNode.List { .. }
+            | std.meta.ExprNode.Is { .. }
+            | std.meta.ExprNode.Destructure { .. }
+            | std.meta.ExprNode.Assert { .. }
+            | std.meta.ExprNode.Move { .. } => c_lone_children(env, at, mut work)
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Whether `callee` is `Task.join` or `Task.join_ok` by its full name.
+priv fn c_joins(env: Env, callee: std.meta.Def) -> bool {
+    let path = (try { sig_type_path(env.d, env.sigs, callee)? } catch { blood.Unsupported { .. } => return false })
+    call_sig_is(env, path, "std.tasks.Task.join_ok") || call_sig_is(env, path, "std.tasks.Task.join")
+}
+
+/// Whether `e` is the task's name, moved or not.
+priv fn c_lone_is(env: Env, e: std.meta.Expr, task: str) -> bool {
+    if e.id >= env.d.exprs.len() { return false }
+    match env.d.exprs[e.id] {
+        std.meta.ExprNode.Local { name } => name == task
+        std.meta.ExprNode.Move { value } => value.id < env.d.exprs.len() && env.d.exprs[value.id] is std.meta.ExprNode.Local { name } && name == task
+        _ => false
+    }
+}
+
+/// Queues what `at` holds, in the same circumstances.
+priv fn c_lone_children(env: Env, at: LonePart, mut work: Vec<LonePart>) {
+    let inner: Vec<(u64, bool)> = []
+    sn_push_children(env.d.exprs[at.id], false, mut inner)
+    for (id, _) in inner { work.push(LonePart { id, ..at }) }
+}
+
+/// A scope whose body [[c_lone]] accepts: entered by `Tasks.lone_enter`, with the body still under the token of
+/// the code around it.
+priv fn conc_lone_scope(env: Env, mut s: State, r: Request, tc: ConcTasks, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let parent = c_scope_token(env, mut s, r, tc, r.expr)?
+    let enter = c_call(env, mut s, r, tc, tc.op_lone_enter, [CArg { value: parent, access: blood.Binder.View }], tc.frame_ty, r.expr)?
+    let frame_l = new_local(mut s, tc.frame_ty, blood.Binder.Move)
+    c_set(env, mut s, frame_l, enter)?
+    let depth = s.b.unwinds.len()
+    let scope = s.b.begin_defer()
+    let _ = c_fcall(env, mut s, r, tc, tc.op_exit, frame_l, tc.unit_ty, r.expr)?
+    // The task is joined by now, and its worker's last steps end without anyone's help.
+    s.b.end_plain_cleanup(scope)?
+    let inner = child_as_mode(r, body, r.ctx.elab)
+    inner.scope.push(Binding { name: CONC_LONE, local: frame_l, binder: blood.Binder.View })
+    let body_n = expr(env, mut s, inner)?
+    c_leave(env, mut s, depth, body_n, r.expr)?
+}

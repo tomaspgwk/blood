@@ -3403,7 +3403,7 @@ priv fn vo_cd_thunk(ty: u32, add_op: compiler.BirBinOp, with_copy_own: bool) -> 
     vo_cd_fn([p0], [s0, cd], [1, 1, 1, ty, 0, 0], [blk], [ob])
 }
 
-/// Canonical `c_box_put` fork worker: `CellStore(p0 + 16, out) -> AtomicRmw(Add, p0, 1, AcqRel) ->`
+/// Canonical `c_box_put` fork worker: `CellStore(p0 + 16, out) -> AtomicRmw(Add, p0, 1, OWN_CD_ORD_ALONE) ->`
 /// `prev_l store/load -> Ne(prev, 0) -> Branch(b1, b3)`, with `b1` dropping `p0 + 16` and checking
 /// `(prev_l & TASK_BOX_TRAPPED_MARK) == 0 -> Branch(b2, b3)`, and `b2` calling `RtFree(p0)`.
 priv fn vo_cd_worker(ty: u32, store_ty: u32, store_off: u64, rmw_op: compiler.AtomRmwOp, rmw_w: compiler.AtomWidth, rmw_val: u64, rmw_ord: u64, cmp_op: compiler.BirBinOp) -> compiler.BirFunction {
@@ -3477,7 +3477,7 @@ priv fn vo_cd_worker(ty: u32, store_ty: u32, store_off: u64, rmw_op: compiler.At
 }
 
 priv fn vo_cd_worker_ok() -> compiler.BirFunction {
-    vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, 3u64, compiler.BirBinOp.Ne)
+    vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, OWN_CD_ORD_ALONE, compiler.BirBinOp.Ne)
 }
 
 priv fn vo_err_wok(m: compiler.BirModule, f: compiler.BirFunction) -> Option<OwnRule> {
@@ -3745,13 +3745,14 @@ test "verify_bir_own: CellDrop accepts canonical c_box_drop_code and c_box_put a
     if dup_slot.counted is Option.Some(c) { let cc = c.clone(); cc.slots.push(no); cc.blocks[0].entry.push(compiler.SlotState.Uninit); dup_slot.counted = Option.Some(cc) }
     assert vo_err(m, dup_slot) is Option.Some(OwnRule.LinearAtExit)
     // Negative: c_box_put handshake mutations.
-    assert vo_err_wok(m, vo_cd_worker(18, 19, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, 3u64, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
-    assert vo_err_wok(m, vo_cd_worker(18, 18, 8u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, 3u64, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
-    assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Xchg, compiler.AtomWidth.U64, 1u64, 3u64, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
-    assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U32, 1u64, 3u64, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
-    assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 2u64, 3u64, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
+    assert vo_err_wok(m, vo_cd_worker(18, 19, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, OWN_CD_ORD_ALONE, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
+    assert vo_err_wok(m, vo_cd_worker(18, 18, 8u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, OWN_CD_ORD_ALONE, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
+    assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Xchg, compiler.AtomWidth.U64, 1u64, OWN_CD_ORD_ALONE, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
+    assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U32, 1u64, OWN_CD_ORD_ALONE, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
+    assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 2u64, OWN_CD_ORD_ALONE, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
     assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, 0u64, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
-    assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, 3u64, compiler.BirBinOp.Eq)) is Option.Some(OwnRule.LinearAtExit)
+    assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, OWN_CD_ORD_ACQ_REL, compiler.BirBinOp.Ne)) is Option.Some(OwnRule.LinearAtExit)
+    assert vo_err_wok(m, vo_cd_worker(18, 18, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, OWN_CD_ORD_ALONE, compiler.BirBinOp.Eq)) is Option.Some(OwnRule.LinearAtExit)
     let w_nostore = vo_cd_worker_ok()
     w_nostore.reg_types.push(0); w_nostore.blocks[0].insts[4] = vo_unit(25)
     if w_nostore.counted is Option.Some(c) { let cc = c.clone(); cc.regs.push(no); cc.blocks[0].insts[4] = io.clone(); w_nostore.counted = Option.Some(cc) }
@@ -3963,7 +3964,7 @@ test "verify_bir_own: CellDrop accepts canonical c_box_drop_code and c_box_put a
     m_badcal.functions[0].function.reg_types[8] = 0
     assert vo_err_nz(m_badcal, worker.clone()) is Option.Some(OwnRule.LinearAtExit)
     let m_mis = m_ok.clone()
-    let w_str = vo_cd_worker(19, 19, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, 3u64, compiler.BirBinOp.Ne); w_str.def = 2u32
+    let w_str = vo_cd_worker(19, 19, 16u64, compiler.AtomRmwOp.Add, compiler.AtomWidth.U64, 1u64, OWN_CD_ORD_ALONE, compiler.BirBinOp.Ne); w_str.def = 2u32
     m_mis.functions[2].function = w_str.clone()
     assert vo_err_nz(m_mis, thunk) is Option.Some(OwnRule.LinearAtExit)
     assert vo_err_nz(m_mis, w_str) is Option.Some(OwnRule.SlotMismatch)
@@ -3985,6 +3986,15 @@ priv fn vo_cd_prepend(mut f: compiler.BirFunction, bi: u64, extra_types: Vec<u32
         cc.blocks[bi].insts = nr
         f.counted = Option.Some(cc)
     }
+}
+
+/// Prepends to block `bi` a load of param 0's word, into the registers from `at` on.
+priv fn vo_cd_look(mut f: compiler.BirFunction, bi: u64, at: u32, order: u64) {
+    vo_cd_prepend(mut f, bi, [1u32, 1u32, 1u32], [
+        vo_inst(compiler.BirOp.LoadPlace { dst: at, place: vo_root(0) }, Option.None),
+        vo_cd_u64(at + 1u32, order),
+        vo_inst(compiler.BirOp.AtomicLoad { dst: at + 2u32, target: compiler.AtomTarget.Addr { addr: at }, width: compiler.AtomWidth.U64, order: at + 1u32 }, Option.None),
+    ])
 }
 
 priv fn vo_cd_append(mut f: compiler.BirFunction, bi: u64, extra_types: Vec<u32>, extra_insts: Vec<compiler.BirInst>) {
@@ -4124,7 +4134,7 @@ priv fn vo_cd_worker_int(shared_ret: bool) -> compiler.BirFunction {
         vo_unit(5),
         vo_inst(compiler.BirOp.LoadPlace { dst: 6, place: vo_root(0) }, Option.None),
         vo_cd_u64(7, std.tasks.TASK_BOX_DONE),
-        vo_cd_u64(8, 3u64),
+        vo_cd_u64(8, OWN_CD_ORD_ALONE),
         vo_inst(compiler.BirOp.AtomicRmw { dst: 9, target: compiler.AtomTarget.Addr { addr: 6 }, val: 7, width: compiler.AtomWidth.U64, op: compiler.AtomRmwOp.Add, order: 8 }, Option.None),
         vo_inst(compiler.BirOp.StorePlace { place: vo_root(2), src: 9 }, Option.None),
         vo_inst(compiler.BirOp.LoadPlace { dst: 10, place: vo_root(2) }, Option.None),
@@ -4591,6 +4601,18 @@ test "verify_bir_own: c_box_put enforces strict positive whitelists on p0, node,
         vo_cd_ld(60, 61),
     ])
     assert vo_err_dc(m_ct, w_tok_ct) is Option.None
+    // Positive: one relaxed look at the box's state in b0. Any other order, a second look, or one past b0 fails.
+    let w_look = vo_cd_worker_int(false)
+    vo_cd_look(mut w_look, 0, 58u32, OWN_CD_ORD_RELAXED)
+    assert vo_err_dc(m, w_look) is Option.None
+    vo_cd_look(mut w_look, 0, 61u32, OWN_CD_ORD_RELAXED)
+    assert vo_err_dc(m, w_look) is Option.Some(OwnRule.LinearAtExit)
+    let w_look_order = vo_cd_worker_int(false)
+    vo_cd_look(mut w_look_order, 0, 58u32, OWN_CD_ORD_ACQUIRE)
+    assert vo_err_dc(m, w_look_order) is Option.Some(OwnRule.LinearAtExit)
+    let w_look_late = vo_cd_worker_int(false)
+    vo_cd_look(mut w_look_late, 1, 58u32, OWN_CD_ORD_RELAXED)
+    assert vo_err_dc(m, w_look_late) is Option.Some(OwnRule.LinearAtExit)
     // Positive: DONE path with canonical BNODE_CELL clear; reusing or freeing its node after RtFree fails.
     let w_done_clr = vo_cd_worker_ok()
     w_done_clr.slots.push(compiler.BirSlot { id: 4, name: "dnode", ty: 1, kind: compiler.BirSlotKind.Local, ownership: compiler.BirSlotOwn.Ordinary })

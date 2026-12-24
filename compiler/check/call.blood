@@ -72,7 +72,7 @@ pub fn call_sealed_op(env: Env, sig: blood.Sig, path: blood.SlotPath, member: st
 priv fn call_tasks_raw_op(sig: blood.Sig, member: str) -> bool {
     sig.node is blood.SigNode.Service { origin, foreign: false, .. } && origin == blood.own.STD_TASKS_ORIGIN
         && (member == "scope_context" || member == "scope_enter" || member == "scope_exit" || member == "fork" || member == "join_raw"
-            || member == "token" || member == "join" || member == "yield_now" || member == "cancel" || member == "is_cancelled")
+            || member == "token" || member == "join" || member == "yield_now" || member == "cancel" || member == "is_cancelled" || member == "lone_enter" || member == "lone_token")
 }
 
 /// A bare struct type name in value position (such as `fail std.NotFound` or `let x = MyStruct`)

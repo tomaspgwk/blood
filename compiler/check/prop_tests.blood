@@ -50,6 +50,8 @@ service Tasks {
     fn is_cancelled(token: CancelToken) -> bool
     fn yield_now(frame: ScopeFrame) -> u64
     fn scope_context(next: std.Option<CancelToken>) -> CancelToken
+    fn lone_enter(parent: CancelToken) -> ScopeFrame from {}
+    fn lone_token(frame: ScopeFrame) -> CancelToken
 }
 fn Task.join<T: ?Discard, E>(move t: Task<T, E>) -> std.Result<T, E> needs { Tasks } { loop {} }
 fn Task.join_ok<T: ?Discard>(move t: Task<T, NoError>) -> T needs { Tasks } { loop {} }
@@ -89,6 +91,8 @@ layer MyTasks: std.tasks.Tasks {
     fn is_cancelled(token: std.tasks.CancelToken) -> bool { false }
     fn yield_now(frame: std.tasks.ScopeFrame) -> u64 { loop {} }
     fn scope_context(next: std.Option<std.tasks.CancelToken>) -> std.tasks.CancelToken { loop {} }
+    fn lone_enter(parent: std.tasks.CancelToken) -> std.tasks.ScopeFrame { loop {} }
+    fn lone_token(frame: std.tasks.ScopeFrame) -> std.tasks.CancelToken { loop {} }
 }
 """
 

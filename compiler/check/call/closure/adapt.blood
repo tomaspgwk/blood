@@ -337,7 +337,7 @@ priv fn named_fn_reach(r: Request, needs: Vec<blood.SlotPath>, ambient: BodyAmbi
     }
     // A worker inherits cancellation, never a lexical right to fork on the caller's frame.
     let parallel = ambient is BodyAmbient.Parallel
-    let scope = [b.clone() for b in r.scope if !parallel || b.name != "@conc:scope"]
+    let scope = [b.clone() for b in r.scope if !parallel || !conc_binding(b)]
     let req = Request { expr: r.expr, scope, ctx, provided: r.provided.clone(), in_region: false, in_plain_fn: false, cap_clamp: r.cap_clamp, lazy_unconfirmed: r.lazy_unconfirmed.clone() }
     NamedFnReach { needs: needs.clone(), ambient, req, snapshot: ambient is BodyAmbient.Inherit }
 }

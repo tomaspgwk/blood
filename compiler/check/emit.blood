@@ -38,8 +38,8 @@ pub enum DeferExit { Normal, Unwinding }
 /// An `errdefer` (OnFail) runs on Unwinding exits only. `closed` once its scope has ended
 /// (CfgBuilder.late). `may_fail` when the checker's row for the action names a failure: what a
 /// run holds and how a block call leaves through it are decided by that row, since a call settled
-/// later writes its Raise only once it settles.
-pub struct DeferTemplate { entry: blood.cfg.BlockId, fails: Vec<blood.SlotPath> = [], expansions: Vec<DeferExpansion> = [], kind: blood.DeferKind = blood.DeferKind.Always, closed: bool = false, may_fail: bool = false }
+/// later writes its Raise only once it settles. `plain`: [[CfgBuilder.end_plain_cleanup]].
+pub struct DeferTemplate { entry: blood.cfg.BlockId, fails: Vec<blood.SlotPath> = [], expansions: Vec<DeferExpansion> = [], kind: blood.DeferKind = blood.DeferKind.Always, closed: bool = false, may_fail: bool = false, plain: bool = false }
 /// One run of a defer: the edge into its copy, where the copy falls through to, and the scopes and
 /// handlers around it there (the defer's own scope excluded), which an explicit `return` or a
 /// failure inside the copy leaves through; `template` is the defer being written around the

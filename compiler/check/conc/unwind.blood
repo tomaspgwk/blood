@@ -56,6 +56,9 @@ priv const C_ORD_RELAXED: u64 = 0
 priv const C_ORD_ACQUIRE: u64 = 1
 priv const C_ORD_RELEASE: u64 = 2
 priv const C_ORD_ACQ_REL: u64 = 3
+/// Not one of `std.sync.Ordering`'s: `AcqRel`, or a plain store while the box says that nobody else can mark it
+/// ([[std.rt.TASK_BOX_ALONE]]).
+priv const C_ORD_ALONE: u64 = 5
 priv fn c_ty_trivial_atom(types: blood.Types, id: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
     pat_node(types, id, at)? is blood.TyNode.Int { .. } | blood.TyNode.Float { .. } | blood.TyNode.Bool | blood.TyNode.Unit | blood.TyNode.Never
 }
@@ -72,11 +75,11 @@ priv fn c_ty_trivial(env: Env, types: blood.Types, id: blood.TyId, at: blood.Sit
     for f in fields { if !c_ty_trivial_atom(sig.types, f.ty, at)? { break false } } else { true }
 }
 
-/// Address `base_l + off` (used for TLS slots and concurrent task outcome boxes).
-priv fn c_word_addr(env: Env, mut s: State, tc: ConcTasks, base_l: u32, off: u64, o: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+/// Address `base_l + off` inside a live block (a TLS slot or a word of a task's outcome box), so the sum never wraps.
+priv fn c_word_addr(env: Env, mut s: State, tc: ConcTasks, base_l: u32, off: u64, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let base = v_local_use(mut s, base_l, [], tc.u64_ty, o)
     let off_n = c_lit(mut s, off, tc.u64_ty, o)?
-    c_bin(env, mut s, std.meta.BinOp.Add, base, off_n, tc.u64_ty, o)?
+    c_intrinsic(env, mut s, "wrapping_add", [base, off_n], [], tc.u64_ty, o)?
 }
 
 priv fn c_tls_load(env: Env, mut s: State, tc: ConcTasks, tls_l: u32, off: u64, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -132,7 +135,7 @@ priv fn c_box_drop_code(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, res_
     agg_project(mut s, parts, VStep.Field { index: 0, ty: tc.u64_ty }, tc.u64_ty, o)
 }
 
-priv fn c_off_addr(env: Env, mut s: State, tc: ConcTasks, base_l: u32, off: u64, o: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+priv fn c_off_addr(env: Env, mut s: State, tc: ConcTasks, base_l: u32, off: u64, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     if off == 0u64 { v_local_use(mut s, base_l, [], tc.u64_ty, o) } else { c_word_addr(env, mut s, tc, base_l, off, o)? }
 }
 
@@ -283,7 +286,7 @@ priv fn c_restore_pending_box(env: Env, mut s: State, tc: ConcTasks, tracked_l: 
 priv fn c_box_put(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, outcome_n: u32, res_ty: blood.TyId, drop_mode: BoxDrop, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
     let put_at = c_box_at(env, mut s, tc, cell_l, o)?
     let _ = c_intrinsic(env, mut s, "cell_store_at", [put_at, outcome_n], [res_ty], tc.unit_ty, o)?
-    let base = v_local_use(mut s, cell_l, [], tc.u64_ty, o); let mark = c_lit(mut s, std.tasks.TASK_BOX_DONE, tc.u64_ty, o)?; let ord = c_lit(mut s, C_ORD_ACQ_REL, tc.u64_ty, o)?
+    let base = v_local_use(mut s, cell_l, [], tc.u64_ty, o); let mark = c_lit(mut s, std.tasks.TASK_BOX_DONE, tc.u64_ty, o)?; let ord = c_lit(mut s, C_ORD_ALONE, tc.u64_ty, o)?
     let prev = c_intrinsic(env, mut s, "atomic_fetch_add_at", [base, mark, ord], [tc.u64_ty], tc.u64_ty, o)?
     let prev_l = new_view_local(mut s, tc.u64_ty); c_set(env, mut s, prev_l, prev)?
     let pv0 = v_local_use(mut s, prev_l, [], tc.u64_ty, o); let zp = c_lit(mut s, 0u64, tc.u64_ty, o)?
@@ -322,7 +325,7 @@ priv fn c_box_put(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, outcome_n:
     let keep = v_unit(mut s, tc.unit_ty, o)?
     let _ = v_if_end(env, mut s, f, keep, o)?
 }
-priv fn c_box_at(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, o: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+priv fn c_box_at(env: Env, mut s: State, tc: ConcTasks, cell_l: u32, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     c_word_addr(env, mut s, tc, cell_l, std.tasks.TASK_BOX_PAYLOAD, o)?
 }
 priv fn c_err_idx(env: Env, all_errs: Vec<blood.SlotPath>, p: blood.SlotPath, at: blood.Site) -> Option<u64> fails { blood.Unsupported } {

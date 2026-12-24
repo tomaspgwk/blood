@@ -5757,6 +5757,8 @@ priv fn own_drained(blk: compiler.BirBlock, ii: u64, root: u32) -> Option<compil
 }
 /// `std.sync.Ordering.AcqRel` discriminant shared with `compiler/check/conc.blood` (`C_ORD_ACQ_REL`).
 priv const OWN_CD_ORD_ACQ_REL: u64 = 3u64
+/// The order of a job's `TASK_BOX_DONE` mark, shared with `compiler/check/conc.blood` (`C_ORD_ALONE`).
+priv const OWN_CD_ORD_ALONE: u64 = 5u64
 /// Maximum single-def `Copy` chain length followed when matching fork-cleanup provenance.
 priv const OWN_CD_COPY_DEPTH: u32 = 8u32
 /// `std.sync.Ordering.Relaxed` discriminant shared with `compiler/check/conc.blood`.
@@ -6410,6 +6412,7 @@ priv fn own_cd_p0_accesses_ok(m: compiler.BirModule, abi: compiler.AbiMemo, f: c
     let free_count: u64 = 0u64
     let free_bb: u64 = nb
     let free_i: u64 = 0u64
+    let state_load_count: u64 = 0u64
     let done_load_count: u64 = 0u64
     let done_load_i: u64 = 0u64
     let int_rmw_count: u64 = 0u64
@@ -6470,6 +6473,13 @@ priv fn own_cd_p0_accesses_ok(m: compiler.BirModule, abi: compiler.AbiMemo, f: c
                     }
                 }
                 compiler.BirOp.AtomicLoad { dst, target: compiler.AtomTarget.Addr { addr }, width, order } => {
+                    // A lone scope's task asks on entry who runs it (`c_bind_context` in `compiler/check/conc.blood`).
+                    if u == 0u64 && state_load_count == 0u64 && (pred_bb != 0u64 || j < store_i)
+                        && inst.ownership is Option.None && cfg_single_def(cfg, dst) && width is compiler.AtomWidth.U64
+                        && own_cd_is_param0(f, cfg, addr) && own_cd_is_const_u64(f, cfg, order, OWN_CD_ORD_RELAXED) {
+                        state_load_count = 1u64
+                        continue
+                    }
                     if inst.ownership is Option.Some || !cfg_single_def(cfg, dst)
                         || !(width is compiler.AtomWidth.U64) || !own_cd_is_node_addr(m, f, cfg, addr)
                         || !own_cd_is_const_u64(f, cfg, order, OWN_CD_ORD_ACQUIRE) {
@@ -6828,7 +6838,7 @@ priv fn own_cd_interrupt_free_ok(m: compiler.BirModule, f: compiler.BirFunction,
 
 /// True when `f` performs `c_box_put`'s exact fork-worker handshake immediately before `bi`:
 /// `CellStore(param0 + 16, outcome)` of an owned, dead `slot_ty`, then
-/// `prev = AtomicRmw(Add, param0, 1, AcqRel)`, then `Branch(prev != 0, then: bi, else: other)`
+/// `prev = AtomicRmw(Add, param0, 1, OWN_CD_ORD_ALONE)`, then `Branch(prev != 0, then: bi, else: other)`
 /// where `pred_bb` is `bi`'s sole predecessor, neither `bi` nor `other` can reach `0`/`pred_bb`/`bi`,
 /// `bi` branches on `(prev & TASK_BOX_TRAPPED_MARK) == 0`, and every `param0`- and `node`-derived
 /// operation satisfies the strict linear-time positive whitelists (`own_cd_p0_accesses_ok`,
@@ -6871,7 +6881,7 @@ priv fn own_cd_box_put(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler
     if !cfg_single_def(cfg, prev) { return false }
     if !(target is compiler.AtomTarget.Addr { addr: baddr } && own_cd_is_param0(f, cfg, baddr)) { return false }
     if !(width is compiler.AtomWidth.U64 && rmw_op is compiler.AtomRmwOp.Add) { return false }
-    if !own_cd_is_const_u64(f, cfg, mark, std.tasks.TASK_BOX_DONE) || !own_cd_is_const_u64(f, cfg, order, OWN_CD_ORD_ACQ_REL) { return false }
+    if !own_cd_is_const_u64(f, cfg, mark, std.tasks.TASK_BOX_DONE) || !own_cd_is_const_u64(f, cfg, order, OWN_CD_ORD_ALONE) { return false }
     let store_i: u64 = pred.insts.len()
     let s = rmw_i
     while s > 0u64 {

@@ -131,6 +131,8 @@ priv fn ct_build_sigs(d: blood.Def) -> blood.Sigs {
             ct_op("is_cancelled", [ct_pv(4)], 2),
             ct_op("yield_now", [ct_pv(3)], 0),
             ct_op("scope_context", [ct_pv(9)], 4),
+            blood.SigOp { from: [blood.SigFromRow { root: blood.SigEscaping.Result, origins: [] }], ..ct_op("lone_enter", [ct_pv(4)], 3) },
+            ct_op("lone_token", [ct_pv(3)], 4),
         ],
     })
     let fn_u64 = fx_sig([u.clone()], blood.SigNode.Fn {
@@ -1553,6 +1555,42 @@ priv fn ct_op_count(c: blood.cfg.Cfg, want_op: u32) -> u64 {
     count
 }
 
+test "a scope that forks one task and only joins it is entered as a lone one, and any other as a full one" {
+    let hdr = "namespace t; fn f(x: u64) -> u64 needs { std.tasks.Tasks }"
+    let lone = [
+        "scope { let tk = fork { a(x) }; std.tasks.Task.join_ok(move tk) }",
+        "scope { let y = b(x); let tk = fork { a(x) }; let z = b(y); z + std.tasks.Task.join_ok(move tk) }",
+        "scope { let tk = fork { a(x) }; if x == 1u64 { b(x) } else { b(2u64) } + std.tasks.Task.join_ok(move tk) }",
+        "scope { let tk = fork { a(x) }; let in = scope { let t2 = fork { b(x) }; std.tasks.Task.join_ok(move t2) }; in + std.tasks.Task.join_ok(move tk) }",
+    ]
+    let full = [
+        // Two tasks, or none.
+        "scope { let tk = fork { a(x) }; let t2 = fork { b(x) }; std.tasks.Task.join_ok(move tk) + std.tasks.Task.join_ok(move t2) }",
+        "scope { a(x) }",
+        // The task may outlive its name's scope or be cancelled.
+        "scope { let tk = fork { a(x) }; std.tasks.Task.cancel(tk); std.tasks.Task.join_ok(move tk) }",
+        // Someone may cancel the scope.
+        "scope { let tk = fork { a(x) }; std.tasks.CancelToken.cancel(std.tasks.scope_token()); std.tasks.Task.join_ok(move tk) }",
+        // A way out before the join.
+        "scope { let tk = fork { a(x) }; if x == 1u64 { return 3u64 }; std.tasks.Task.join_ok(move tk) }",
+        // Joined under the token of an inner scope.
+        "scope { let tk = fork { a(x) }; scope { std.tasks.Task.join_ok(move tk) } }",
+    ]
+    for body in lone {
+        let (graph, _) = ct_check_cfg_named("$hdr { $body }")?
+        assert ct_op_count(graph, 10u32) != 0u64 && ct_op_count(graph, 0u32) == 0u64
+        // Its task compares the box with the mark of a join on the spot, and else has a context of its own.
+        assert ct_op_count(ct_arm(graph, 0)?.body, 9u32) == 2u64
+    }
+    for body in full {
+        let entered = try {
+            let (graph, _) = ct_check_cfg_named("$hdr { $body }")?
+            ct_op_count(graph, 10u32)
+        } catch { blood.Rejected { .. } => 0u64, blood.Unsupported { .. } => 0u64 }
+        assert entered == 0u64
+    }
+}
+
 test "with_timeout skips inner scope_enter unless body uses fork or scope_token" {
     let hdr = "namespace t; fn f(d: std.time.Duration, x: u64) -> u64 needs { std.tasks.Tasks } fails { std.tasks.Timeout }"
     // Plain body: 1 `scope_enter` (op 0) in outer, 0 in Arm 0.
@@ -1612,7 +1650,7 @@ test "a conc arm without a value slot refuses value writes and value drops as ma
     s.b.g.types.nodes = [blood.TyNode.Unit]
     let _ = new_local(mut s, blood.Ordinal.of(0u64), blood.Binder.Move)
     let unit_v = v_unit(mut s, blood.Ordinal.of(0u64), fx_e(0))?
-    let tc = ConcTasks { slot: 0u16, path: blood.SlotPath { slots: [] }, op_enter: 0u32, op_context: 0u32, op_exit: 0u32, op_token: 0u32,
+    let tc = ConcTasks { slot: 0u16, path: blood.SlotPath { slots: [] }, op_lone_enter: 0u32, op_lone_token: 0u32, op_enter: 0u32, op_context: 0u32, op_exit: 0u32, op_token: 0u32,
         op_fork: 0u32, op_join_raw: 0u32, op_cancel: 0u32,
         u64_ty: blood.Ordinal.of(0u64), unit_ty: blood.Ordinal.of(0u64), bool_ty: blood.Ordinal.of(0u64),
         frame_ty: blood.Ordinal.of(0u64), token_ty: blood.Ordinal.of(0u64), raw_task_ty: blood.Ordinal.of(0u64),

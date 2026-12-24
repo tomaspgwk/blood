@@ -166,7 +166,7 @@ priv fn conc_with_timeout(env: Env, mut s: State, r: Request, duration_ty: std.m
     let needs_scope = c_body_needs_scope(env, body)
     let .Some((expired_bb, live_bb)) = branch else {
         let dead_tok = new_view_local(mut s, tc.token_ty)
-        let (dn, _, _) = c_isolated(env, mut s, child(r, body, win_ty), tc, dead_tok, tc.unit_ty, needs_scope)?
+        let (dn, _, _) = c_isolated(env, mut s, child(r, body, win_ty), tc, dead_tok, .None, tc.unit_ty, needs_scope)?
         if win_ty is .Some(w) { let _ = expect_node(env, mut s, dn, w, site(body), blood.Code.TypeMismatch)? }
         let never = ty(mut s, blood.TyNode.Never, at)?; return v_dead(mut s, never, r.expr)
     }
@@ -188,7 +188,7 @@ priv fn conc_with_timeout(env: Env, mut s: State, r: Request, duration_ty: std.m
     // `ScopeFrame` on plain bodies; `scope_cancelled()`, `sleep()`, and direct nested scopes still
     // read the TLS token bound unconditionally by `c_bind_context`.
     let id0 = c_open_task(mut s, tc, body)?; s.bodies[id0.to_u64()].conc_arm = true
-    let (n0, errs0, h0) = c_isolated(env, mut s, child(r, body, win_ty), tc, tok_l, tc.unit_ty, needs_scope)?
+    let (n0, errs0, h0) = c_isolated(env, mut s, child(r, body, win_ty), tc, tok_l, .None, tc.unit_ty, needs_scope)?
     let t0 = known_ty(mut s, n0, site(body))?
     if win_ty is .Some(w) { let _ = expect_node(env, mut s, n0, w, site(body), blood.Code.TypeMismatch)? }
     let res_ty = win_ty ?? t0
@@ -209,7 +209,7 @@ priv fn conc_with_timeout(env: Env, mut s: State, r: Request, duration_ty: std.m
     // Arm 1: timer task; only claims the winner word when `wait_timeout` returns `false` (elapsed).
     let id1 = c_open_task(mut s, tc, duration)?
     let d1 = s.b.unwinds.len()
-    c_bind_context(env, mut s, r, tc, tok_l, duration)?
+    c_bind_context(env, mut s, r, tc, tok_l, .None, duration)?
     let tok_v = v_local_use(mut s, tok_l, [], tc.token_ty, duration)
     let ns_arg = v_local_use(mut s, ns_l, [], tc.u64_ty, duration)
     let wait_ev = service_evidence(env, mut s, r.provided, r.provided.len(), tc.path, site(duration))?

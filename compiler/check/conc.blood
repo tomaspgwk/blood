@@ -1,8 +1,12 @@
 /// Structured concurrency frontend (`scope`, `fork`, `all`, `race`, `race_ok`, `with_timeout`) desugared onto `std.tasks.Tasks`.
 namespace blood.check;
 
+/// The name of the binding that holds a task scope's frame, and of a [[c_lone]] scope's.
+priv const CONC_SCOPE: str = "@conc:scope"
+priv const CONC_LONE: str = "@conc:lone"
+
 priv struct ConcTasks {
-    slot: u16, path: blood.SlotPath, op_enter: u32, op_context: u32, op_exit: u32, op_token: u32, op_fork: u32, op_join_raw: u32, op_cancel: u32
+    slot: u16, path: blood.SlotPath, op_lone_enter: u32, op_lone_token: u32, op_enter: u32, op_context: u32, op_exit: u32, op_token: u32, op_fork: u32, op_join_raw: u32, op_cancel: u32
     u64_ty: blood.TyId, unit_ty: blood.TyId, bool_ty: blood.TyId
     frame_ty: blood.TyId, token_ty: blood.TyId, raw_task_ty: blood.TyId, raw_inner_ty: blood.TyId, no_err_ty: blood.TyId
     task_slot: blood.SlotPath, task_inner_slot: blood.SlotPath, result_slot: blood.SlotPath, option_slot: blood.SlotPath
@@ -32,6 +36,7 @@ priv fn conc_tasks(env: Env, mut s: State, r: Request, at: blood.Site) -> ConcTa
     let op_context = c_op(ops, "scope_context", at)?
     let op_fork = c_op(ops, "fork", at)?; let op_join_raw = c_op(ops, "join_raw", at)?
     let op_cancel = c_op(ops, "cancel", at)?
+    let op_lone_enter = c_op(ops, "lone_enter", at)?; let op_lone_token = c_op(ops, "lone_token", at)?
     let _ = c_op(ops, "yield_now", at)?
     let u64_ty = ty(mut s, blood.TyNode.Int { signed: false, bits: 64 }, at)?; let unit_ty = ty(mut s, blood.TyNode.Unit, at)?
     let bool_ty = ty(mut s, blood.TyNode.Bool, at)?
@@ -72,7 +77,7 @@ priv fn conc_tasks(env: Env, mut s: State, r: Request, at: blood.Site) -> ConcTa
     }
     shaped_open_guard(env, result_slot, res_variants, res_ownership.is_linear(), at, "structured concurrency", "opens and builds")?
     ConcTasks {
-        slot, path, op_enter, op_context, op_exit, op_token, op_fork, op_join_raw, op_cancel,
+        slot, path, op_lone_enter, op_lone_token, op_enter, op_context, op_exit, op_token, op_fork, op_join_raw, op_cancel,
         u64_ty, unit_ty, bool_ty, frame_ty, token_ty, raw_task_ty, raw_inner_ty,
         no_err_ty: raw_args[1], task_slot, task_inner_slot, result_slot, option_slot,
     }
@@ -148,14 +153,29 @@ priv fn c_call(env: Env, mut s: State, r: Request, tc: ConcTasks, op: u32, args:
 priv fn c_fcall(env: Env, mut s: State, r: Request, tc: ConcTasks, op: u32, frame_l: u32, ret: blood.TyId, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let fv = v_local_use(mut s, frame_l, [], tc.frame_ty, o); c_call(env, mut s, r, tc, op, [CArg { value: fv, access: blood.Binder.View }], ret, o)?
 }
-priv fn c_parent(scope: Vec<Binding>) -> Option<u32> {
-    loop (i: u64 = scope.len()) { if i == 0 { break Option.None }; if scope[i - 1].name == "@conc:scope" { break Option.Some { value: scope[i - 1].local } }; continue(i - 1) }
+/// The frame of the innermost task scope open in `scope`, and whether it is a [[c_lone]] one.
+priv fn c_parent(scope: Vec<Binding>) -> Option<(u32, bool)> {
+    loop (i: u64 = scope.len()) {
+        if i == 0 { break .None }
+        if conc_binding(scope[i - 1]) { break .Some((scope[i - 1].local, scope[i - 1].name == CONC_LONE)) }
+        continue(i - 1)
+    }
 }
+/// The token tasks and scopes made here descend from: the innermost open scope's, else the running task's.
+priv fn c_scope_token(env: Env, mut s: State, r: Request, tc: ConcTasks, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    match c_parent(r.scope) {
+        .Some((frame_l, lone)) => c_fcall(env, mut s, r, tc, if lone { tc.op_lone_token } else { tc.op_token }, frame_l, tc.token_ty, o)?
+        .None => c_context(env, mut s, r, tc, .None, o)?
+    }
+}
+/// Whether `b` holds a task scope's frame: the one binding a body that runs on another thread, or later, must not
+/// see.
+pub fn conc_binding(b: Binding) -> bool { b.name == CONC_SCOPE || b.name == CONC_LONE }
 /// The frames of the task scopes open in `scope`, innermost last: each one's exit joins every
 /// task forked in it (OpenBody.joined_by).
 pub fn conc_scope_frames(scope: Vec<Binding>) -> Vec<u32> {
     let out: Vec<u32> = []
-    for b in scope { if b.name == "@conc:scope" { out.push(b.local) } }
+    for b in scope { if conc_binding(b) { out.push(b.local) } }
     out
 }
 /// Read the selected layer's dynamic token, or install one and return the displaced token.
@@ -171,13 +191,39 @@ priv fn c_context(env: Env, mut s: State, r: Request, tc: ConcTasks, next: Optio
     c_call(env, mut s, r, tc, tc.op_context, [CArg { value: arg, access: blood.Binder.View }], tc.token_ty, o)?
 }
 
-priv fn c_bind_context(env: Env, mut s: State, r: Request, tc: ConcTasks, token: u32, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+/// Puts the running code under `token` until its body ends. `box`: the outcome box of a lone scope's task, which
+/// its own thread runs at the join under that very token, so that there is nothing to put.
+priv fn c_bind_context(env: Env, mut s: State, r: Request, tc: ConcTasks, token: u32, box: Option<u32>, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    if box is .Some(cell_l) {
+        let state = c_load_off_u64(env, mut s, tc, cell_l, 0, C_ORD_RELAXED, o)?
+        let alone = c_lit(mut s, std.rt.TASK_BOX_ALONE, tc.u64_ty, o)?
+        let moved_v = c_bin(env, mut s, std.meta.BinOp.Ne, state, alone, tc.bool_ty, o)?
+        let moved_l = new_view_local(mut s, tc.bool_ty)
+        c_set(env, mut s, moved_l, moved_v)?
+        let saved = new_view_local(mut s, tc.token_ty)
+        let old = c_context_if(env, mut s, r, tc, moved_l, token, o)?
+        c_set(env, mut s, saved, old)?
+        let scope = s.b.begin_defer()
+        let _ = c_context_if(env, mut s, r, tc, moved_l, saved, o)?
+        s.b.end_plain_cleanup(scope)?
+        return
+    }
     let old = c_context(env, mut s, r, tc, .Some(token), o)?
     let saved = new_view_local(mut s, tc.token_ty)
     c_set(env, mut s, saved, old)?
     let scope = s.b.begin_defer()
     let _ = c_context(env, mut s, r, tc, .Some(saved), o)?
-    let _ = s.b.end_defer(scope)?
+    s.b.end_plain_cleanup(scope)?
+}
+
+/// [[c_context]] of `next` where `cond_l` holds, else `next`.
+priv fn c_context_if(env: Env, mut s: State, r: Request, tc: ConcTasks, cond_l: u32, next: u32, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let cond = v_local_use(mut s, cond_l, [], tc.bool_ty, o)
+    let .Some(f) = v_if_start(env, mut s, cond, tc.token_ty, o)? else { return v_local_use(mut s, next, [], tc.token_ty, o) }
+    let old = c_context(env, mut s, r, tc, .Some(next), o)?
+    v_if_else(env, mut s, f, old)?
+    let same = v_local_use(mut s, next, [], tc.token_ty, o)
+    v_if_end(env, mut s, f, same, o)?
 }
 
 priv fn c_scope_token_local(env: Env, mut s: State, r: Request, tc: ConcTasks, frame: u32, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -190,10 +236,7 @@ priv fn c_scope_token_local(env: Env, mut s: State, r: Request, tc: ConcTasks, f
 /// Enters a task scope here: its parent's token (or a root one), its limit, then `scope_enter`,
 /// held in a fresh frame local, returned.
 priv fn c_enter(env: Env, mut s: State, r: Request, tc: ConcTasks, limit: Option<u64>, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    let ptok = match c_parent(r.scope) {
-        .Some(pl) => c_fcall(env, mut s, r, tc, tc.op_token, pl, tc.token_ty, o)?
-        .None => c_context(env, mut s, r, tc, .None, o)?
-    }
+    let ptok = c_scope_token(env, mut s, r, tc, o)?
     let opt_u64 = c_opt_ty(mut s, tc, tc.u64_ty, site(o))?
     let lim_n = match limit { .Some(value) => { let lv = c_lit(mut s, value, tc.u64_ty, o)?; c_some(env, mut s, opt_u64, lv, o)? }, .None => c_none(mut s, opt_u64, o)? }
     let enter = c_call(env, mut s, r, tc, tc.op_enter, [CArg { value: ptok, access: blood.Binder.View }, CArg { value: lim_n, access: blood.Binder.View }], tc.frame_ty, o)?
@@ -208,7 +251,7 @@ priv fn c_exit_defer(env: Env, mut s: State, r: Request, tc: ConcTasks, frame_l:
     let _ = c_fcall(env, mut s, r, tc, tc.op_exit, frame_l, tc.unit_ty, o)?
     let _ = s.b.end_defer(scope)?
     let token = c_scope_token_local(env, mut s, r, tc, frame_l, o)?
-    c_bind_context(env, mut s, r, tc, token, o)?
+    c_bind_context(env, mut s, r, tc, token, .None, o)?
     (depth, token)
 }
 /// Leaves the scope opened at `depth` with value `n`, taken before the scope's exit runs.
@@ -263,22 +306,22 @@ priv fn c_cancel_if(env: Env, mut s: State, r: Request, tc: ConcTasks, tok_l: u3
 }
 /// An arm checked as its own task in the current (task) body: no loop or caller frame reaches out
 /// of it, and its failures land on an open handler, returned with its value and what it raised.
-priv fn c_isolated(env: Env, mut s: State, move r: Request, tc: ConcTasks, token: u32, ret: blood.TyId, open_scope: bool) -> (u32, Vec<blood.SlotPath>, HandlerFrame) fails { blood.Rejected, blood.Unsupported } {
+priv fn c_isolated(env: Env, mut s: State, move r: Request, tc: ConcTasks, token: u32, box: Option<u32>, ret: blood.TyId, open_scope: bool) -> (u32, Vec<blood.SlotPath>, HandlerFrame) fails { blood.Rejected, blood.Unsupported } {
     let outer = dot_flow(s)
     let loops = std.mem.take(mut s.loops)
     flow_set(mut s, DotFlow { in_defer: false, in_conc_arm: true, ret, tries: outer.tries, in_errdefer: false })
     s.tries.push(TryFrame { raised: [] })
     let h = s.b.open_handler()
     let depth = s.b.unwinds.len()
-    c_bind_context(env, mut s, r, tc, token, r.expr)?
+    c_bind_context(env, mut s, r, tc, token, box, r.expr)?
     let inner = move r
     inner.in_region = false
     // Cancellation crosses through the task context; a lexical fork frame belongs to its worker.
-    inner.scope.retain(|b| b.name != "@conc:scope")
+    inner.scope.retain(|b| !conc_binding(b))
     if open_scope {
         let bf = c_enter(env, mut s, inner, tc, Option.None, inner.expr)?
         let _ = c_exit_defer(env, mut s, inner, tc, bf, inner.expr)?
-        inner.scope.push(Binding { name: "@conc:scope", local: bf, binder: blood.Binder.View })
+        inner.scope.push(Binding { name: CONC_SCOPE, local: bf, binder: blood.Binder.View })
     }
     let body = check_scoped_expr(env, mut s, inner, outer, move loops, true)?
     let n = c_leave(env, mut s, depth, body, inner.expr)?
@@ -295,8 +338,8 @@ pub fn c_arm_raised(raised: Vec<blood.SlotPath>, at: blood.Site) fails { blood.R
 /// Lowers `std.tasks.scope_token()` to `Tasks.token(@conc:scope)` for the innermost enclosing `scope`.
 pub fn conc_scope_token(env: Env, mut s: State, r: Request, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let tc = conc_tasks(env, mut s, r, at)?
-    let frame_l = c_parent(r.scope) ?? fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.ScopeBlock { token: "scope_token()" } }])
-    c_fcall(env, mut s, r, tc, tc.op_token, frame_l, tc.token_ty, r.expr)?
+    if c_parent(r.scope) is .None { fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.ScopeBlock { token: "scope_token()" } }]) }
+    c_scope_token(env, mut s, r, tc, r.expr)?
 }
 pub fn conc_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
     match env.d.exprs[r.expr.id] {
@@ -310,9 +353,10 @@ pub fn conc_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Reject
 }
 priv fn conc_scope(env: Env, mut s: State, r: Request, limit: Option<u64>, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let tc = conc_tasks(env, mut s, r, site(r.expr))?
+    if limit is .None && c_lone(env, body) { return conc_lone_scope(env, mut s, r, tc, body)? }
     let frame_l = c_enter(env, mut s, r, tc, limit, r.expr)?
     let (depth, _) = c_exit_defer(env, mut s, r, tc, frame_l, r.expr)?
-    let inner = child_as_mode(r, body, r.ctx.elab); inner.scope.push(Binding { name: "@conc:scope", local: frame_l, binder: blood.Binder.View })
+    let inner = child_as_mode(r, body, r.ctx.elab); inner.scope.push(Binding { name: CONC_SCOPE, local: frame_l, binder: blood.Binder.View })
     let body_n = expr(env, mut s, inner)?
     c_leave(env, mut s, depth, body_n, r.expr)?
 }
@@ -320,7 +364,7 @@ priv fn conc_scope(env: Env, mut s: State, r: Request, limit: Option<u64>, body:
 /// the task writes its `Ok`/`Err` into, the task forked, and the `Task` over both.
 priv fn conc_fork(env: Env, mut s: State, r: Request, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr); let tc = conc_tasks(env, mut s, r, at)?
-    let frame_l = c_parent(r.scope) ?? fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.ScopeBlock { token: "fork" } }])
+    let (frame_l, lone) = c_parent(r.scope) ?? fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.ScopeBlock { token: "fork" } }])
     let cell_l = new_view_local(mut s, tc.u64_ty)
     // The box is made here, once the body's type says how large it is.
     let pre = s.b.pending_gap(tc.unit_ty)?
@@ -334,7 +378,7 @@ priv fn conc_fork(env: Env, mut s: State, r: Request, body: std.meta.Expr) -> u3
     let inherited = c_intrinsic(env, mut s, "cell_load_at", [source], [tc.token_ty], tc.token_ty, r.expr)?
     let token = new_view_local(mut s, tc.token_ty)
     c_set(env, mut s, token, inherited)?
-    let (body_n, raised, h) = c_isolated(env, mut s, child(r, body, Option.None), tc, token, tc.unit_ty, false)?; let body_ty = known_ty(mut s, body_n, site(body))?
+    let (body_n, raised, h) = c_isolated(env, mut s, child(r, body, Option.None), tc, token, if lone { .Some(cell_l) } else { .None }, tc.unit_ty, false)?; let body_ty = known_ty(mut s, body_n, site(body))?
     if raised.len() > 1 { fail reject(at, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text: "fork body may raise at most one error type" }]) }
     let err_ty = if raised.len() == 1 { ty(mut s, blood.TyNode.Named { slot: raised[0].clone(), args: [] }, at)? } else { tc.no_err_ty }
     let res_ty = ty(mut s, blood.TyNode.Named { slot: tc.result_slot.clone(), args: [body_ty, err_ty] }, at)?
@@ -367,7 +411,7 @@ priv fn conc_fork(env: Env, mut s: State, r: Request, body: std.meta.Expr) -> u3
     let initial = c_intrinsic(env, mut s, "size_of", [], [tc.token_ty], tc.u64_ty, r.expr)?
     let sz_n = v_if_end(env, mut s, size_if, initial, r.expr)?
     let parent_l = new_view_local(mut s, tc.token_ty)
-    let parent_v = c_fcall(env, mut s, r, tc, tc.op_token, frame_l, tc.token_ty, r.expr)?
+    let parent_v = c_scope_token(env, mut s, r, tc, r.expr)?
     c_set(env, mut s, parent_l, parent_v)?
     let head_n = c_lit(mut s, std.tasks.TASK_BOX_PAYLOAD, tc.u64_ty, r.expr)?; let alloc_n = c_bin(env, mut s, std.meta.BinOp.Add, head_n, sz_n, tc.u64_ty, r.expr)?
     let cell_init = c_intrinsic(env, mut s, "rt_alloc", [alloc_n], [], tc.u64_ty, r.expr)?
@@ -559,7 +603,7 @@ priv fn conc_multi(env: Env, mut s: State, r: Request, arms: Vec<std.meta.Expr>,
     for i: u64 in 0..arms.len() {
         let o = arms[i]
         let id = c_open_task(mut s, tc, o)?; s.bodies[id.to_u64()].conc_arm = true
-        let (n, errs, h) = c_isolated(env, mut s, child(r, arms[i], win_ty), tc, tok_l, tc.unit_ty, false)?; let t = known_ty(mut s, n, site(arms[i]))?
+        let (n, errs, h) = c_isolated(env, mut s, child(r, arms[i], win_ty), tc, tok_l, .None, tc.unit_ty, false)?; let t = known_ty(mut s, n, site(arms[i]))?
         if is_race {
             if win_ty is .Some(w) { let _ = expect_node(env, mut s, n, w, site(o), blood.Code.TypeMismatch)? }
             else if !ty_is_never(s.b.g.types, t) { win_ty = .Some(t) }
