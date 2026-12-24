@@ -894,14 +894,15 @@ test "P0-4: every Mutex critical section links a node at the current export dept
     std.rt.tls_set(TLS_EXPORT_DEPTH, 2u64);
     defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth);
 
-    let (n_state, n_owner, n_depth, n_wakes) = m.with(|mut v: Vec<u8>| -> (u64, u64, u64, u64) {
+    let turn_a = mutex_turn_addr(mutex_id_addr<Vec<u8>>(m));
+    let (n_state, n_owner, n_depth, n_wake_a, n_wake_b) = m.with(|mut v: Vec<u8>| -> (u64, u64, u64, u64, u64) {
         let h = unwind_head();
         v.push(0x22u8);
         (unwind_word(h, MUTEX_NODE_STATE), unwind_word(h, MUTEX_NODE_OWNER), unwind_word(h, MUTEX_NODE_DEPTH),
-         unwind_word(h, MUTEX_NODE_WAKE_A) | unwind_word(h, MUTEX_NODE_WAKE_B))
+         unwind_word(h, MUTEX_NODE_WAKE_A), unwind_word(h, MUTEX_NODE_WAKE_B))
     });
-    // A plain mutex's contenders all park on its lock word: its node names no wake words.
-    assert n_state == sa && n_owner == oa && n_depth == 2u64 && n_wakes == 0u64;
+    // A mutex's contenders sleep at its turn word, so its node names that one.
+    assert n_state == sa && n_owner == oa && n_depth == 2u64 && n_wake_a == turn_a && n_wake_b == 0u64;
     assert unwind_head() == base && !m.is_poisoned();
     assert std.rt.atomic_load_at<u32>(sa, Ordering.Acquire) == MUTEX_UNLOCKED;
 
@@ -935,7 +936,7 @@ priv fn assert_unwind_node(head: u64, prev: u64, sa: u64, oa: u64, depth: u64) {
     assert unwind_word(head, MUTEX_NODE_STATE) == sa;
     assert unwind_word(head, MUTEX_NODE_OWNER) == oa;
     assert unwind_word(head, MUTEX_NODE_DEPTH) == depth;
-    assert (unwind_word(head, MUTEX_NODE_WAKE_A) | unwind_word(head, MUTEX_NODE_WAKE_B)) == 0u64;
+    assert unwind_word(head, MUTEX_NODE_WAKE_A) != 0u64 && unwind_word(head, MUTEX_NODE_WAKE_B) == 0u64;
 }
 
 test "uniform unwind stack-slot skip: depth 0 leaves TLS untouched and active nested sections chain cleanly" {
@@ -1251,6 +1252,73 @@ priv fn mutex_lin_vec_consume(move v: MutexLinearVec) -> (u64, u64) {
 
 priv fn mutex_lin_align64_new(value: u64, consumed_a: u64) -> MutexLinearAlign64 {
     MutexLinearAlign64 { value, consumed_a }
+}
+
+/// Holds `m` until `n` forked contenders count as its waiters, poisons it if `poison`, and lets go. The
+/// lock word as it was with all of them waiting.
+priv fn hold_until_counted(m: Mutex<u64>, n: u32, poison: bool) -> u32 needs { std.tasks.Tasks } {
+    let (sa, oa, _) = mutex_addrs<u64>(m);
+    let ia = mutex_id_addr<u64>(m);
+    let nap = Atomic.new<u32>(0u32);
+    let word: u32 = 0;
+    mutex_lock_impl(sa, oa, ia, false);
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(n.to_u64());
+        for _ in 0..n {
+            let job: std.tasks.Task<(), std.tasks.NoError> = fork { m.with(|mut v: u64| -> () { v = v + 1u64 }) };
+            jobs.push_linear(move job)
+        }
+        word = std.rt.atomic_load_at<u32>(sa, Ordering.Acquire);
+        while word / MUTEX_WAITER < n {
+            std.rt.park_u32_timeout(atomic_addr_of(nap), 0u32, 100_000u64);
+            word = std.rt.atomic_load_at<u32>(sa, Ordering.Acquire);
+        }
+        if poison { mutex_poison_at(sa, oa, mutex_turn_addr(ia)) }
+        mutex_unlock_impl(sa, oa, ia);
+        for job in move jobs { let _ = std.tasks.Task.join(move job) }
+    }
+    let _ = Atomic.into_inner<u32>(move nap);
+    word
+}
+
+test "a contended Mutex counts its waiters, gives each a turn and ends as a free word with none left" {
+    let m = Mutex.new<u64>(0u64);
+    let turn_a = mutex_turn_addr(mutex_id_addr<u64>(m));
+    let busy = provide { std.tasks.Tasks = std.tasks.PoolTasks } { hold_until_counted(m, 3u32, false) };
+    assert busy / MUTEX_WAITER == 3u32 && (busy & MUTEX_LOCKED) != 0u32;
+    assert std.rt.atomic_load_at<u32>(turn_a, Ordering.Acquire) == 0u32;
+    assert mutex_state_load<u64>(m) == MUTEX_UNLOCKED;
+    let total = Mutex.into_inner<u64>(move m);
+    assert total == 3u64;
+}
+
+test "one release of a contended Mutex gives one turn however many wait, and none while a turn is out" {
+    let m = Mutex.new<u64>(0u64);
+    let (sa, oa, _) = mutex_addrs<u64>(m);
+    let ia = mutex_id_addr<u64>(m);
+    let turn_a = mutex_turn_addr(ia);
+
+    std.rt.atomic_store_at<u32>(sa, MUTEX_LOCKED | (3u32 * MUTEX_WAITER), Ordering.Release);
+    mutex_unlock_impl(sa, oa, ia);
+    let first = (mutex_state_load<u64>(m), std.rt.atomic_load_at<u32>(turn_a, Ordering.Acquire));
+    let barged = mutex_try_lock_impl(sa, oa, ia, false);
+    mutex_unlock_impl(sa, oa, ia);
+    let second = (mutex_state_load<u64>(m), std.rt.atomic_load_at<u32>(turn_a, Ordering.Acquire));
+
+    let waiting = MUTEX_WAKING | (3u32 * MUTEX_WAITER);
+    assert barged && first == (waiting, 1u32) && second == (waiting, 1u32);
+    std.rt.atomic_store_at<u32>(sa, MUTEX_UNLOCKED, Ordering.Release);
+    let _ = Mutex.into_inner<u64>(move m);
+}
+
+priv fn mutex_poisoned_while_counted_trap_body() {
+    let m = Mutex.new<u64>(0u64);
+    let _ = provide { std.tasks.Tasks = std.tasks.PoolTasks } { hold_until_counted(m, 2u32, true) };
+    let _ = Mutex.into_inner<u64>(move m);
+}
+
+test "poison reaches the waiters a Mutex counts" {
+    provide { std.os.Libc, std.test.TrapChild } { expect_requires_trap(mutex_poisoned_while_counted_trap_body) }
 }
 
 priv fn mutex_lin_align64_consume(move a: MutexLinearAlign64) -> u64 {

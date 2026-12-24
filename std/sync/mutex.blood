@@ -8,6 +8,18 @@ namespace std.sync;
 pub const MUTEX_UNLOCKED: u32 = 0u32;
 pub const MUTEX_LOCKED: u32 = 1u32;
 pub const MUTEX_LOCKED_CONTENDED: u32 = 2u32;
+/// The word of a [[Mutex]] counts the threads that wait for it in units of `MUTEX_WAITER`, beside its
+/// `MUTEX_LOCKED` bit. They sleep at [[mutex_turn_addr]], the number of turns given and not yet taken, so
+/// they stay asleep while others pass the lock around. `MUTEX_WAKING` belongs to the one thread that took a
+/// turn or tries again on its own: until it holds the lock or sleeps, no release gives another turn. A lock
+/// without a turn word (the runtime's own) marks waiters with `MUTEX_LOCKED_CONTENDED` and wakes one at
+/// each release.
+priv const MUTEX_WAKING: u32 = 4u32;
+priv const MUTEX_WAITER: u32 = 8u32;
+/// How often a thread that did not get a [[Mutex]] tries again before it sleeps, and how many pauses it
+/// leaves the word alone each time.
+priv const MUTEX_ROUNDS: u32 = 4u32;
+priv const MUTEX_ROUND_PAUSES: u32 = 30u32;
 /// Unrecoverable: the guarded value may already be moved out of its slot (an `@export` trap skips
 /// the `defer` write-back). A poisoned cell is never acquirable and never reopened, so
 /// [[mutex_lock_slow_inner]], [[mutex_lock_raw_slow]], and every `try_*` path trap
@@ -58,6 +70,12 @@ priv fn mutex_is_poisoned_state(st: u32) -> bool {
     st == MUTEX_POISONED
 }
 
+/// True while some thread holds the lock whose word is `st`.
+@inline
+priv fn mutex_is_held_state(st: u32) -> bool {
+    ((st & MUTEX_LOCKED) != 0u32 || st == MUTEX_LOCKED_CONTENDED) && !mutex_is_poisoned_state(st)
+}
+
 /// Traps deterministically on same-thread re-entry (pure in VM + native).
 priv fn mutex_trap_deadlock(reentered: bool) requires !reentered {}
 
@@ -73,18 +91,18 @@ priv struct MutexSlot<T> { value: T }
 
 /// Inline, movable mutual-exclusion lock (`linear`, 0 heap allocs; `Portable + Shareable` iff `T: Portable`).
 @prelude
-pub linear struct Mutex<T> { priv slot: MutexSlot<T>, priv state: Atomic<u32>, priv ld_id: Atomic<u32>, priv owner_tid: Atomic<u64> }
+pub linear struct Mutex<T> { priv slot: MutexSlot<T>, priv state: Atomic<u32>, priv ld_id: Atomic<u64>, priv owner_tid: Atomic<u64> }
 
 @inline
 priv fn mutex_new_any<T: ?Discard + std.Portable>(move value: T) -> Mutex<T> {
-    Mutex<T> { slot: MutexSlot<T> { value }, state: Atomic.new<u32>(MUTEX_UNLOCKED), ld_id: Atomic.new<u32>(0u32), owner_tid: Atomic.new<u64>(0u64) }
+    Mutex<T> { slot: MutexSlot<T> { value }, state: Atomic.new<u32>(MUTEX_UNLOCKED), ld_id: Atomic.new<u64>(0u64), owner_tid: Atomic.new<u64>(0u64) }
 }
 @inline
 priv fn mutex_into_inner_any<T: ?Discard + std.Portable>(move m: Mutex<T>) -> T {
     let st = Atomic.load(m.state, Ordering.Acquire);
     mutex_trap_unrecoverable(st != MUTEX_UNLOCKED);
     if std.rt.lockdep_maybe_retire() {
-        let id = Atomic.load(m.ld_id, Ordering.Acquire);
+        let id = (Atomic.load(m.ld_id, Ordering.Acquire) & 0xFFFF_FFFFu64).to_u32();
         if id != 0u32 { std.rt.lockdep_retire_if_ready(std.rt.LOCKDEP_ID_TAG | id.to_u64()) }
     }
     let s = mutex_unwrap<T>(move m);
@@ -105,14 +123,16 @@ pub fn Mutex.into_inner<T: ?Discard + std.Portable>(move m: Mutex<T>) -> T { mut
 @inline priv fn mutex_addrs_id<T: ?Discard + std.Portable>(m: Mutex<T>) -> (u64, u64, u64, u64) {
     (atomic_addr_of(m.state), atomic_addr_of(m.owner_tid), mutex_slot_addr<T>(m.slot), atomic_addr_of(m.ld_id))
 }
-@inline priv fn mutex_parts_addrs<T: ?Discard + std.Portable>(slot: MutexSlot<T>, state: Atomic<u32>, ld_id: Atomic<u32>, owner: Atomic<u64>) -> (u64, u64, u64, u64) {
+@inline priv fn mutex_parts_addrs<T: ?Discard + std.Portable>(slot: MutexSlot<T>, state: Atomic<u32>, ld_id: Atomic<u64>, owner: Atomic<u64>) -> (u64, u64, u64, u64) {
     (atomic_addr_of(state), atomic_addr_of(owner), mutex_slot_addr<T>(slot), atomic_addr_of(ld_id))
 }
-/// True while a live holder owns the cell (`MUTEX_LOCKED` or `MUTEX_LOCKED_CONTENDED`). A
+/// The word threads that wait for a [[Mutex]] sleep on: the high half of its lockdep id word at `id_a`.
+@inline priv fn mutex_turn_addr(id_a: u64) -> u64 { id_a + 4u64 }
+/// True while a live holder owns the cell (`MUTEX_LOCKED`, counted waiters or not). A
 /// poisoned cell is not held: it is [[Mutex.is_poisoned]].
 pub fn Mutex.is_locked<T: ?Discard + std.Portable>(m: Mutex<T>) -> bool {
     let st = mutex_state_load<T>(m);
-    st == MUTEX_LOCKED || st == MUTEX_LOCKED_CONTENDED
+    mutex_is_held_state(st)
 }
 
 /// Declares the cell unrecoverable: clears the owner, moves the lock word to `MUTEX_POISONED` so
@@ -122,10 +142,14 @@ pub fn Mutex.is_locked<T: ?Discard + std.Portable>(m: Mutex<T>) -> bool {
 /// it for every section linked on [[TLS_HELD_MUTEX]] when a trap `_longjmp`s past the skipped
 /// `defer`, and `std.sync` tests replay it here. A normal `fail` never poisons: its defers write
 /// `T` back, pop the node and unlock.
-priv fn mutex_poison_at(state_a: u64, owner_a: u64) {
+priv fn mutex_poison_at(state_a: u64, owner_a: u64, turn_a: u64 = 0u64) {
     std.rt.atomic_store_at<u64>(owner_a, 0u64, Ordering.Release);
     let _prev = std.rt.atomic_swap_at<u32>(state_a, MUTEX_POISONED, Ordering.AcqRel);
     std.rt.wake_all_u32(state_a);
+    if turn_a != 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u32>(turn_a, 1u32, Ordering.AcqRel);
+        std.rt.wake_all_u32(turn_a)
+    }
     if std.rt.lockdep_maybe_retire() {
         if std.rt.lockdep_active_tls() { std.rt.lockdep_on_unlock(state_a) }
         std.rt.lockdep_retire_if_ready(state_a);
@@ -220,7 +244,12 @@ priv fn mutex_lock_impl(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool
         }
         return ()
     }
-    mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable);
+    // The VM's atomic cells have no address half-way: its fibers use the plain protocol.
+    if id_a != 0u64 && std.perf.steps() == 0 {
+        mutex_lock_counted(state_a, owner_a, mutex_turn_addr(id_a), cur, suspendable)
+    } else {
+        mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable)
+    }
     if ld_ts != 0u64 {
         let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
         if key != 0u64 { std.rt.lockdep_after_acquire(ld_ts, key, std.dbg_site()) }
@@ -308,6 +337,72 @@ priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bo
     }
 }
 
+/// Takes a [[Mutex]] whose word was `initial`, not free.
+@cold
+priv fn mutex_lock_counted(state_a: u64, owner_a: u64, turn_a: u64, initial: u32, suspendable: bool) {
+    let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
+    mutex_trap_deadlock(mutex_same_thread(std.rt.atomic_load_at<u64>(owner_a, Ordering.Acquire), tid));
+    let cur = initial;
+    let round: u32 = 0;
+    // Whether this thread is in the count, and whether it owns the mark.
+    let counted = false;
+    let marked = false;
+    loop {
+        mutex_trap_unrecoverable(mutex_is_poisoned_state(cur));
+        let held: bool = (cur & MUTEX_LOCKED) != 0u32;
+        // One thread at a time tries again on its own; more would only slow the holder down.
+        if held && round < MUTEX_ROUNDS && (marked || (cur & MUTEX_WAKING) == 0u32) {
+            round = round + 1;
+            if !marked && cur >= MUTEX_WAITER {
+                let (prev, won) = std.rt.atomic_cas_at<u32>(state_a, cur, cur | MUTEX_WAKING, Ordering.AcqRel, Ordering.Acquire);
+                if !won { cur = prev; continue }
+                marked = true
+            }
+            for _ in 0..MUTEX_ROUND_PAUSES { std.rt.spin_loop_hint() }
+            cur = std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire);
+            continue
+        }
+        let mark: u32 = if marked { MUTEX_WAKING } else { 0u32 };
+        let count: u32 = if counted { MUTEX_WAITER } else { 0u32 };
+        let next: u32 = if held { (cur ^ mark) + MUTEX_WAITER - count } else { (cur ^ mark ^ MUTEX_LOCKED) - count };
+        let (prev, swapped) = std.rt.atomic_cas_at<u32>(state_a, cur, next, Ordering.AcqRel, Ordering.Acquire);
+        if !swapped { cur = prev; continue }
+        if !held {
+            std.rt.atomic_store_at<u64>(owner_a, tid, Ordering.Release);
+            break ()
+        }
+        mutex_take_turn(state_a, turn_a);
+        counted = true;
+        marked = true;
+        round = 0;
+        cur = std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire);
+    }
+}
+
+/// Sleeps until this counted thread takes a turn, or until the lock is poisoned: then every sleeper is woken.
+priv fn mutex_take_turn(state_a: u64, turn_a: u64) {
+    let tok = std.rt.enter_blocking(.ContendedMutex);
+    loop {
+        if mutex_is_poisoned_state(std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire)) { break }
+        let turns: u32 = std.rt.atomic_load_at<u32>(turn_a, Ordering.Acquire);
+        if turns != 0u32 {
+            if std.rt.atomic_cas_at<u32>(turn_a, turns, turns - 1u32, Ordering.AcqRel, Ordering.Relaxed).1 { break }
+            continue
+        }
+        // Sliced whenever no rescue thread is confirmed running (not only while a recovery
+        // flag is already up): an abort that arms a replacement after this park began wakes
+        // only the rescue thread, so the next slice's handoff must make it instead.
+        let retry_ns = std.rt.pool_host_wait_slice_ns();
+        if retry_ns == 0 {
+            std.rt.park_u32(turn_a, 0u32);
+        } else {
+            std.rt.park_u32_timeout(turn_a, 0u32, retry_ns);
+            if std.rt.atomic_load_at<u32>(turn_a, Ordering.Acquire) == 0u32 { std.rt.pool_block_hint() }
+        }
+    }
+    std.rt.exit_blocking(tok)
+}
+
 @inline
 @overflow(wrap)
 priv fn mutex_try_lock_impl(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool) -> bool {
@@ -316,16 +411,20 @@ priv fn mutex_try_lock_impl(state_a: u64, owner_a: u64, id_a: u64, suspendable: 
         else { std.rt.lockdep_prepare_try_lock() }
     } else { 0u64 };
     let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
-    let (_, won) = std.rt.atomic_cas_at<u32>(state_a, MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed);
-    if won {
-        std.rt.atomic_store_at<u64>(owner_a, tid, Ordering.Release);
-        if ld_ts != 0u64 {
-            let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
-            if key != 0u64 { std.rt.lockdep_after_acquire(ld_ts, key, std.dbg_site()) }
+    loop (cur: u32 = MUTEX_UNLOCKED) {
+        let (prev, won) = std.rt.atomic_cas_at<u32>(state_a, cur, cur | MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed);
+        if won {
+            std.rt.atomic_store_at<u64>(owner_a, tid, Ordering.Release);
+            if ld_ts != 0u64 {
+                let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
+                if key != 0u64 { std.rt.lockdep_after_acquire(ld_ts, key, std.dbg_site()) }
+            }
+            break true
         }
-        return true
+        // Free, while threads that wait for it are still on their way.
+        if prev >= MUTEX_WAKING && (prev & MUTEX_LOCKED) == 0u32 { continue(prev) }
+        break false
     }
-    false
 }
 
 @inline
@@ -376,7 +475,7 @@ priv fn mutex_unlock_slow(state_a: u64, owner_a: u64, id_a: u64, initial: u32, o
         mutex_unlock_notify(state_a, id_a);
         return ()
     }
-    if cur != MUTEX_LOCKED && cur != MUTEX_LOCKED_CONTENDED {
+    if !mutex_is_held_state(cur) {
         // Still clear this thread's lockdep entry when a nested unwind (`unwind_recover_self_locks`)
         // already unlocked an outer-depth lock while skipping `mutex_unlock_notify`.
         mutex_unlock_notify(state_a, id_a);
@@ -384,9 +483,18 @@ priv fn mutex_unlock_slow(state_a: u64, owner_a: u64, id_a: u64, initial: u32, o
     }
     if !owner_cleared { std.rt.atomic_store_at<u64>(owner_a, 0u64, Ordering.Relaxed) }
     loop {
-        let (prev, done) = std.rt.atomic_cas_at<u32>(state_a, cur, MUTEX_UNLOCKED, Ordering.Release, Ordering.Relaxed);
+        let due: bool = cur >= MUTEX_WAITER && (cur & MUTEX_WAKING) == 0u32;
+        let next: u32 = if cur == MUTEX_LOCKED_CONTENDED { MUTEX_UNLOCKED }
+            else { (cur ^ MUTEX_LOCKED) | if due { MUTEX_WAKING } else { 0u32 } };
+        let (prev, done) = std.rt.atomic_cas_at<u32>(state_a, cur, next, Ordering.Release, Ordering.Relaxed);
         if done {
-            if cur == MUTEX_LOCKED_CONTENDED { std.rt.wake_one_u32(state_a) }
+            if due {
+                let turn_a = mutex_turn_addr(id_a);
+                let _ = std.rt.atomic_fetch_add_at<u32>(turn_a, 1u32, Ordering.AcqRel);
+                std.rt.wake_one_u32(turn_a)
+            } else if cur == MUTEX_LOCKED_CONTENDED {
+                std.rt.wake_one_u32(state_a)
+            }
             mutex_unlock_notify(state_a, id_a);
             return ()
         }
@@ -396,7 +504,7 @@ priv fn mutex_unlock_slow(state_a: u64, owner_a: u64, id_a: u64, initial: u32, o
             mutex_unlock_notify(state_a, id_a);
             return ()
         }
-        if cur != MUTEX_LOCKED && cur != MUTEX_LOCKED_CONTENDED {
+        if !mutex_is_held_state(cur) {
             mutex_unlock_notify(state_a, id_a);
             return ()
         }
@@ -450,10 +558,11 @@ priv fn mutex_unwind_enter_slow(node_a: u64) -> u64 {
 }
 
 /// Fills a blank caller-frame [[MutexUnwindNode]] at `node_a` (from [[mutex_unwind_blank]],
-/// leaving `wake_a` and `wake_b` zero) with `(state_a, owner_a, depth)` and links it onto
+/// leaving `wake_b` zero) with `(state_a, owner_a, depth, turn_a)` and links it onto
 /// [[TLS_HELD_MUTEX]], returning the previous head for [[std.rt.mutex_unwind_leave]].
 @cold
-priv fn mutex_unwind_link_slot(node_a: u64, state_a: u64, owner_a: u64, depth: u64) -> u64 {
+priv fn mutex_unwind_link_slot(node_a: u64, state_a: u64, owner_a: u64, depth: u64, turn_a: u64) -> u64 {
+    std.rt.atomic_store_at<u64>(node_a.wrapping_add(MUTEX_NODE_WAKE_A), turn_a, Ordering.Relaxed);
     std.rt.atomic_store_at<u64>(node_a.wrapping_add(MUTEX_NODE_STATE), state_a, Ordering.Relaxed);
     std.rt.atomic_store_at<u64>(node_a.wrapping_add(MUTEX_NODE_OWNER), owner_a, Ordering.Relaxed);
     std.rt.atomic_store_at<u64>(node_a.wrapping_add(MUTEX_NODE_DEPTH), depth, Ordering.Relaxed);
@@ -483,10 +592,10 @@ pub fn std.rt.mutex_unwind_leave(token: u64) {
 /// Lets a trap caught by an enclosing `@export` frame poison the lock at `state_a`. `node` is a
 /// [[mutex_unwind_blank]] in the caller's frame. Returns the token for [[std.rt.mutex_unwind_leave]].
 @inline(always)
-priv fn mutex_unwind_link(node: MutexUnwindNode, state_a: u64, owner_a: u64) -> u64 {
+priv fn mutex_unwind_link(node: MutexUnwindNode, state_a: u64, owner_a: u64, id_a: u64) -> u64 {
     let depth = mutex_unwind_depth()
     if depth == 0 { return MUTEX_UNWIND_SKIP }
-    mutex_unwind_link_slot(mutex_unwind_node_addr(node), state_a, owner_a, depth)
+    mutex_unwind_link_slot(mutex_unwind_node_addr(node), state_a, owner_a, depth, mutex_turn_addr(id_a))
 }
 
 /// Runs `body` while the caller already holds the raw lock word at `state_a`
@@ -503,7 +612,7 @@ pub fn std.rt.mutex_unwind_raw<R: ?Discard>(state_a: u64, body: () -> R from { b
     } else {
         let node_a = mutex_unwind_node_addr(node)
         // A raw word has no owner word for the unwind to clear, so it clears the node's own.
-        mutex_unwind_link_slot(node_a, state_a, node_a.wrapping_add(MUTEX_NODE_OWNER), depth)
+        mutex_unwind_link_slot(node_a, state_a, node_a.wrapping_add(MUTEX_NODE_OWNER), depth, 0)
     }
     defer std.rt.mutex_unwind_leave(tok)
     body()?
@@ -517,7 +626,7 @@ pub fn Mutex.with<T: ?Discard + std.Portable, R: ?Discard>(m: view Mutex<T>, bod
     mutex_lock_impl(sa, oa, ia, true)
     defer mutex_unlock_impl(sa, oa, ia)
     let node = mutex_unwind_blank()
-    let tok = mutex_unwind_link(node, sa, oa)
+    let tok = mutex_unwind_link(node, sa, oa, ia)
     defer std.rt.mutex_unwind_leave(tok)
     let val: T = std.rt.cell_load_at<T>(va)
     defer std.rt.cell_store_at<T>(va, move val)
@@ -536,7 +645,7 @@ pub fn Mutex.try_with<T: ?Discard + std.Portable, R: ?Discard>(m: view Mutex<T>,
     }
     defer mutex_unlock_impl(sa, oa, ia)
     let node = mutex_unwind_blank()
-    let tok = mutex_unwind_link(node, sa, oa)
+    let tok = mutex_unwind_link(node, sa, oa, ia)
     defer std.rt.mutex_unwind_leave(tok)
     let val: T = std.rt.cell_load_at<T>(va)
     defer std.rt.cell_store_at<T>(va, move val)
