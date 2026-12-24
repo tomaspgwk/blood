@@ -10056,13 +10056,14 @@ priv fn enter_blocking_impl(page: u64, kind: BlockKind) -> BlockToken {
         if pool_blocking_retry_slice_ns_on(page) != 0 { pool_block_hint() }
         return block_token_none()
     }
-    let _ = kind
     let me = pool_slot_peek(page)
     if me >= POOL_MAX_SLOTS {
         // Must go through [[pool_block_hint]] (the closed-bundle VM purity barrier) so pure tests stay on VM fibers.
         pool_block_hint()
         return block_token_none()
     }
+    // Others who would only wait for the same mutex are no help.
+    if !(kind is .ContendedMutex) { stack_call_begins() }
     let d = page_deque_at(page, me)
     let bg = std.rt.atomic_load_at<u64>(d + DQ_BLK_GEN, std.sync.Ordering.Acquire)
     // Publish odd `DQ_BLK_GEN` (`SeqCst`) before giving `P` (returning a passive token when `P`
@@ -10159,6 +10160,7 @@ priv fn exit_blocking_impl(page: u64, tok: BlockToken) {
     let d: u64 = page_deque_at(page, me);
     let bg: u64 = std.rt.atomic_load_at<u64>(d + DQ_BLK_GEN, std.sync.Ordering.Acquire);
     if (bg & 1u64) == 0u64 || bg != tok.gen { return () }
+    stack_call_ends();
     std.rt.atomic_store_at<u64>(d + DQ_BLK_GEN, u64_add_wrap(bg, 1u64), std.sync.Ordering.SeqCst);
     if !passive { pool_p_retake(page, me) }
 }

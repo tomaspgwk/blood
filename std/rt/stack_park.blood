@@ -72,6 +72,8 @@ priv const SR_JOB_EXEC: u64 = 448
 priv const SR_JOB_HELP: u64 = 456
 /// Address of the `u32` that ends the present wait once it is not `0` ([[stack_park_cancel]]), or `0`.
 priv const SR_FIRED: u64 = 464
+/// What the job here does as soon as it has to wait: the newest [[on_wait_push]] node, or `0`.
+priv const SR_ON_WAIT: u64 = 480
 /// The thread's [[TLS_MESSAGES]] when the present run began.
 priv const SR_MESSAGES: u64 = 472
 /// The job's `std.tasks.CancelWaitNode`, on the cancel hub of the scope it last waited in. A thread's own stack
@@ -263,6 +265,98 @@ priv fn stack_wake_as(addr: u64, n: u64, told: u64) -> u64 {
     stack_hook(POOL_HOOK_WAKE, addr, n, told)
 }
 
+/// A node of [[on_wait_push]]: the one before it, `code`, `env`, `slow_at`, when the blocking call the job is in began if
+/// that is measured, and how many it made.
+priv const OW_CODE: u64 = 8
+priv const OW_ENV: u64 = 16
+priv const OW_SLOW: u64 = 24
+priv const OW_SINCE: u64 = 32
+priv const OW_CALLS: u64 = 40
+pub const ON_WAIT_BYTES: u64 = 48
+/// From how long on a blocking call is worth another job, and for how many quick ones after it the next still counts
+/// as such.
+priv const SLOW_CALL_NS: u64 = 50_000
+priv const SLOW_CALL_TRUST: u64 = 8
+
+/// Has the running job do `code(env)` each time it is about to wait off its thread, until [[on_wait_pop]]: a job that
+/// works through several things on its own can so leave those it did not begin to others. It does so before a
+/// blocking call as well once the word at `slow_at`, which jobs may share, says that these take long. `node_a` names
+/// [[ON_WAIT_BYTES]] in a frame of the job, which must not end before. `false`, and nothing is registered, for code
+/// that cannot wait off its thread.
+@overflow(wrap)
+pub fn on_wait_push(node_a: u64, code: u64, env: u64, slow_at: u64) -> bool {
+    if !stack_can_wait() { return false }
+    let rec: u64 = tls_get(TLS_STACK);
+    rt_store_u64(node_a, 0, rt_load_u64(rec, SR_ON_WAIT));
+    rt_store_u64(node_a, OW_CODE, code);
+    rt_store_u64(node_a, OW_ENV, env);
+    rt_store_u64(node_a, OW_SLOW, slow_at);
+    rt_store_u64(node_a, OW_SINCE, 0);
+    rt_store_u64(node_a, OW_CALLS, 0);
+    rt_store_u64(rec, SR_ON_WAIT, node_a);
+    true
+}
+
+/// Ends the newest [[on_wait_push]], whose node is at `node_a`.
+@inline
+@overflow(wrap)
+pub fn on_wait_pop(node_a: u64) { rt_store_u64(tls_get(TLS_STACK), SR_ON_WAIT, rt_load_u64(node_a, 0)) }
+
+/// `code(env)`, for a job that was given both as words. The VM has no code at an address: never called there.
+pub fn job_call(code: u64, env: u64) { provide { JobSys } { JobSys.run(code, env) } }
+
+/// Does what the job on `rec` registered for its waits, the outer ones too: they are as stuck as it is.
+@cold
+@overflow(wrap)
+priv fn stack_tell(rec: u64) {
+    let first: u64 = rt_load_u64(rec, SR_ON_WAIT);
+    rt_store_u64(rec, SR_ON_WAIT, 0);
+    loop (node: u64 = first) {
+        if node == 0 { break }
+        job_call(rt_load_u64(node, OW_CODE), rt_load_u64(node, OW_ENV));
+        continue(rt_load_u64(node, 0))
+    }
+    rt_store_u64(rec, SR_ON_WAIT, first)
+}
+
+/// The running job is about to make a call that may block its thread.
+@inline
+@overflow(wrap)
+pub fn stack_call_begins() {
+    let rec: u64 = tls_get(TLS_STACK);
+    if rec == 0 || rt_load_u64(rec, SR_ON_WAIT) == 0 { return () }
+    stack_call_noted(rec)
+}
+
+@overflow(wrap)
+priv fn stack_call_noted(rec: u64) {
+    let node: u64 = rt_load_u64(rec, SR_ON_WAIT);
+    if std.rt.atomic_load_at<u64>(rt_load_u64(node, OW_SLOW), std.sync.Ordering.Relaxed) != 0 { stack_tell(rec) }
+    let calls: u64 = rt_load_u64(node, OW_CALLS);
+    rt_store_u64(node, OW_CALLS, calls + 1);
+    // The first ones, then now and then: the clock costs a part of a quick call.
+    rt_store_u64(node, OW_SINCE, if calls < 8 || calls & 7 == 0 { std.rt.monotonic_ns() } else { 0 })
+}
+
+/// The call of [[stack_call_begins]] returned.
+@inline
+@overflow(wrap)
+pub fn stack_call_ends() {
+    let rec: u64 = tls_get(TLS_STACK);
+    if rec == 0 { return () }
+    let node: u64 = rt_load_u64(rec, SR_ON_WAIT);
+    if node == 0 || rt_load_u64(node, OW_SINCE) == 0 { return () }
+    let took: u64 = std.rt.monotonic_ns() - rt_load_u64(node, OW_SINCE);
+    rt_store_u64(node, OW_SINCE, 0);
+    let slow_at: u64 = rt_load_u64(node, OW_SLOW);
+    let trust: u64 = std.rt.atomic_load_at<u64>(slow_at, std.sync.Ordering.Relaxed);
+    if took >= SLOW_CALL_NS {
+        if trust != SLOW_CALL_TRUST { std.rt.atomic_store_at<u64>(slow_at, SLOW_CALL_TRUST, std.sync.Ordering.Relaxed) }
+    } else if trust != 0 {
+        std.rt.atomic_store_at<u64>(slow_at, trust - 1, std.sync.Ordering.Relaxed)
+    }
+}
+
 /// Counts a message the running job sent or received.
 @inline(always)
 @overflow(wrap)
@@ -326,6 +420,11 @@ priv fn stack_wait_on(page: u64, addr: u64, expect: u32, deadline: u64) -> bool 
     let me: u64 = rt_load_u64(rec, SR_SLOT);
     let lot: u64 = stack_lot(page);
     if !stack_may_wait(page, lot, me) { lane_shut(); return false }
+    if rt_load_u64(rec, SR_ON_WAIT) != 0 {
+        stack_tell(rec);
+        // What it did may itself have had to wait.
+        me = rt_load_u64(rec, SR_SLOT)
+    }
     let ready: u64 = stack_next(page, me);
     if ready == 0 { lane_shut() }
     let home: u64 = rt_load_u64(rec, SR_HOME);
@@ -835,7 +934,8 @@ priv fn stack_make(rec: u64, me: u64, again: bool) {
     for i: u64 in 0..22 { rt_store_u64(rec, SR_WORDS + i * 8, 0) }
     rt_store_u64(rec, SR_SCOPE, 0);
     rt_store_u64(rec, SR_ARENA, 0);
-    rt_store_u64(rec, SR_FIRED, 0)
+    rt_store_u64(rec, SR_FIRED, 0);
+    rt_store_u64(rec, SR_ON_WAIT, 0)
 }
 
 @inline(always)
