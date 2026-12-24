@@ -49,26 +49,34 @@ pub const LOCKDEP_TLS_OFF: u64 = 1u64;
 /// with user-space `state_a` addresses used by raw `std.rt.mutex_lock_at` callers.
 pub const LOCKDEP_ID_TAG: u64 = 0x8000_0000_0000_0000u64;
 
+/// Where the id starts in a `Mutex.ld_id` word: the bits below count the turns the lock has out
+/// ([[std.sync.MUTEX_TURNS]]).
+priv const LOCKDEP_ID_SHIFT: u32 = 2u32;
+
 /// Permanently exhausted sentinel for `LockdepGraph[G_NEXT_MUTEX_ID]` (never assigned as a
-/// `Mutex.ld_id`, preventing `u32` wraparound back to `0` or `1`).
-priv const LOCKDEP_ID_EXHAUSTED: u32 = 0xFFFF_FFFFu32;
+/// `Mutex.ld_id`, preventing wraparound back to `0` or `1`).
+priv const LOCKDEP_ID_EXHAUSTED: u32 = 0x3FFF_FFFFu32;
+
+/// The id in the `Mutex.ld_id` word `word`, `0` if never assigned.
+@inline(always)
+pub fn lockdep_word_id(word: u32) -> u32 { word >> LOCKDEP_ID_SHIFT }
 
 /// Reads a `Mutex.ld_id` word and returns its tagged lockdep key (`0` if never assigned).
 @inline(always)
 @overflow(wrap)
 pub fn lockdep_read_id_key(id_a: u64) -> u64 {
-    let id: u32 = std.rt.atomic_load_at<u32>(id_a, std.sync.Ordering.Acquire);
-    if id == 0u32 || id == LOCKDEP_ID_EXHAUSTED { 0u64 } else { LOCKDEP_ID_TAG | id.to_u64() }
+    let id: u32 = lockdep_word_id(std.rt.atomic_load_at<u32>(id_a, std.sync.Ordering.Acquire));
+    if id == 0u32 { 0u64 } else { LOCKDEP_ID_TAG | id.to_u64() }
 }
 
-/// Ensures `id_a` holds a non-zero monotonic `u32` ID from `g[G_NEXT_MUTEX_ID]` and returns its
+/// Ensures `id_a` holds a non-zero monotonic ID from `g[G_NEXT_MUTEX_ID]` and returns its
 /// tagged lockdep key, or `0` once `G_NEXT_MUTEX_ID` saturates at [[LOCKDEP_ID_EXHAUSTED]]
-/// (warning once and leaving `id_a == 0` so exhausted mutexes are skipped without aliasing).
+/// (warning once and leaving the ID `0` so exhausted mutexes are skipped without aliasing).
 @inline
 @overflow(wrap)
 priv fn lockdep_ensure_id_key(g: u64, id_a: u64) -> u64 {
-    let cur: u32 = std.rt.atomic_load_at<u32>(id_a, std.sync.Ordering.Acquire);
-    if cur != 0u32 && cur != LOCKDEP_ID_EXHAUSTED { return LOCKDEP_ID_TAG | cur.to_u64() }
+    let known: u64 = lockdep_read_id_key(id_a);
+    if known != 0u64 { return known }
     let next_at: u64 = g + G_NEXT_MUTEX_ID;
     let fresh: u32 = loop {
         let n: u32 = std.rt.atomic_load_at<u32>(next_at, std.sync.Ordering.Relaxed);
@@ -83,15 +91,15 @@ priv fn lockdep_ensure_id_key(g: u64, id_a: u64) -> u64 {
         );
         if won { break candidate }
     };
-    if fresh == 0u32 {
-        let raced: u32 = std.rt.atomic_load_at<u32>(id_a, std.sync.Ordering.Acquire);
-        return if raced != 0u32 && raced != LOCKDEP_ID_EXHAUSTED { LOCKDEP_ID_TAG | raced.to_u64() } else { 0u64 }
+    if fresh == 0u32 { return lockdep_read_id_key(id_a) }
+    loop {
+        let word: u32 = std.rt.atomic_load_at<u32>(id_a, std.sync.Ordering.Acquire);
+        if lockdep_word_id(word) != 0u32 { break LOCKDEP_ID_TAG | lockdep_word_id(word).to_u64() }
+        let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+            id_a, word, word | (fresh << LOCKDEP_ID_SHIFT), std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+        );
+        if won { break LOCKDEP_ID_TAG | fresh.to_u64() }
     }
-    let (prev, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
-        id_a, 0u32, fresh, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
-    );
-    let id: u32 = if won { fresh } else { prev };
-    if id == 0u32 || id == LOCKDEP_ID_EXHAUSTED { 0u64 } else { LOCKDEP_ID_TAG | id.to_u64() }
 }
 
 /// Process-wide once-init latch values stored in `RtRoot[ROOT_LOCKDEP_STATE]` (`u32`).

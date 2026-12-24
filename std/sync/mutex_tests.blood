@@ -894,7 +894,7 @@ test "P0-4: every Mutex critical section links a node at the current export dept
     std.rt.tls_set(TLS_EXPORT_DEPTH, 2u64);
     defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth);
 
-    let turn_a = mutex_turn_addr(mutex_id_addr<Vec<u8>>(m));
+    let turn_a = mutex_id_addr<Vec<u8>>(m);
     let (n_state, n_owner, n_depth, n_wake_a, n_wake_b) = m.with(|mut v: Vec<u8>| -> (u64, u64, u64, u64, u64) {
         let h = unwind_head();
         v.push(0x22u8);
@@ -1273,7 +1273,7 @@ priv fn hold_until_counted(m: Mutex<u64>, n: u32, poison: bool) -> u32 needs { s
             std.rt.park_u32_timeout(atomic_addr_of(nap), 0u32, 100_000u64);
             word = std.rt.atomic_load_at<u32>(sa, Ordering.Acquire);
         }
-        if poison { mutex_poison_at(sa, oa, mutex_turn_addr(ia)) }
+        if poison { mutex_poison_at(sa, oa, ia) }
         mutex_unlock_impl(sa, oa, ia);
         for job in move jobs { let _ = std.tasks.Task.join(move job) }
     }
@@ -1283,7 +1283,7 @@ priv fn hold_until_counted(m: Mutex<u64>, n: u32, poison: bool) -> u32 needs { s
 
 test "a contended Mutex counts its waiters, gives each a turn and ends as a free word with none left" {
     let m = Mutex.new<u64>(0u64);
-    let turn_a = mutex_turn_addr(mutex_id_addr<u64>(m));
+    let turn_a = mutex_id_addr<u64>(m);
     let busy = provide { std.tasks.Tasks = std.tasks.PoolTasks } { hold_until_counted(m, 3u32, false) };
     assert busy / MUTEX_WAITER == 3u32 && (busy & MUTEX_LOCKED) != 0u32;
     assert std.rt.atomic_load_at<u32>(turn_a, Ordering.Acquire) == 0u32;
@@ -1292,11 +1292,15 @@ test "a contended Mutex counts its waiters, gives each a turn and ends as a free
     assert total == 3u64;
 }
 
+test "a Mutex takes two words beside what it guards" {
+    assert std.mem.size_of<Mutex<u64>>() == 24u64 && std.mem.size_of<Mutex<(u64, u64, u64)>>() == 40u64;
+}
+
 test "one release of a contended Mutex gives one turn however many wait, and none while a turn is out" {
     let m = Mutex.new<u64>(0u64);
     let (sa, oa, _) = mutex_addrs<u64>(m);
     let ia = mutex_id_addr<u64>(m);
-    let turn_a = mutex_turn_addr(ia);
+    let turn_a = ia;
 
     std.rt.atomic_store_at<u32>(sa, MUTEX_LOCKED | (3u32 * MUTEX_WAITER), Ordering.Release);
     mutex_unlock_impl(sa, oa, ia);

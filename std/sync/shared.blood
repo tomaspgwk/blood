@@ -203,7 +203,7 @@ priv fn shared_retire_mutex_at<T: ?Discard + std.Portable>(ptr: u64, off: u64) {
     if std.rt.lockdep_maybe_retire() {
         let v: view SharedWrap<Mutex<T>> = shared_view_at<SharedWrap<Mutex<T>>>(ptr + off);
         let id_a = mutex_id_addr<T>(v.inner);
-        let id = std.rt.atomic_swap_at<u32>(id_a, 0u32, Ordering.AcqRel);
+        let id = std.rt.lockdep_word_id(std.rt.atomic_swap_at<u32>(id_a, 0u32, Ordering.AcqRel));
         if id != 0u32 { std.rt.lockdep_retire_if_ready(std.rt.LOCKDEP_ID_TAG | id.to_u64()) }
     }
 }
