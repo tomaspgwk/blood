@@ -53,6 +53,7 @@ A rival still wins, or draws, in these cases (measured 2026-12-24 on a 24-CPU Ry
 - Six chains of four stages that each compute, thus as many jobs as CPUs: Blood takes 38 % more time than Go with
   500 ns per item and a channel of 1, and 15 % more with 20 us per item and a channel of 64. With four chains Blood
   is faster.
+- `par_map` over 4,000,000 items of 1 ns: a draw with Rayon on an idle host, 15 to 20 % more time on a loaded one.
 
 ## Limits
 
