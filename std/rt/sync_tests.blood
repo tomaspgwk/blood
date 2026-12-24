@@ -5174,15 +5174,15 @@ priv fn h1_nested_scenario() -> i32 {
     if flagged { 0 } else { 65 }
 }
 
-/// Takes `m` once its holder has it, and bumps it.
-priv fn h1_lock_bump(m: std.sync.Mutex<u64>) -> u64 {
-    while !m.is_locked() { pool_yield() }
+/// Takes `m` once its holder had it, and bumps it.
+priv fn h1_lock_bump(m: std.sync.Mutex<u64>, held: std.sync.Atomic<u32>) -> u64 {
+    while held.load(.Acquire) == 0 { pool_yield() }
     m.with(|mut v: u64| -> u64 { v = v + 1u64; v })
 }
 
 /// Holds `m` until a message arrives on `ch`: what it got.
-priv fn h1_lock_hold(m: std.sync.Mutex<u64>, ch: std.sync.Channel<u64>) -> u64 {
-    m.with(|mut v: u64| -> u64 { v + (try { ch.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }) })
+priv fn h1_lock_hold(m: std.sync.Mutex<u64>, ch: std.sync.Channel<u64>, held: std.sync.Atomic<u32>) -> u64 {
+    m.with(|mut v: u64| -> u64 { held.store(1, .Release); v + (try { ch.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }) })
 }
 
 /// A `OffPoolTasks` child that forks a pool job and waits for its message before joining it.
@@ -5213,11 +5213,12 @@ priv fn h1_blocking_join(ch: std.sync.Channel<u64>) -> u64 {
 priv fn h1_lock_scenario() -> i32 {
     let m = std.sync.Mutex.new<u64>(0u64)
     let ch = std.sync.Channel.new<u64>(1u64)
+    let held = std.sync.Atomic.new<u32>(0)
     let locked = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
-            let a = fork { h1_lock_bump(m) }
+            let a = fork { h1_lock_bump(m, held) }
             let b = fork { let _ = ch.send(1u64); () }
-            let got = h1_lock_hold(m, ch)
+            let got = h1_lock_hold(m, ch, held)
             let _ = std.tasks.Task.join(move b)
             let bumped = a.join_ok()
             got == 1u64 && bumped == 1u64
@@ -7355,6 +7356,8 @@ priv fn retakep_cpu_bound_child(width: u64, total: u64, hold_ns: u64) -> i32 nee
     if sync02_fresh_pool(width) != width { return 10 }
     if !pool_running() || pool_ld(pool_at(POOL_WIDTH_OFF)) < width + 2u64 { return 0 }
     let page: u64 = pool_at(0)
+    // On a host with no more CPUs than that, jobs that compute do earn threads past the width.
+    pool_st(page + POOL_CPUS_OFF, width + 1)
     // Shared words: [0]=live, [8]=active, [16]=peak, [24]=gate, [32]=ran, [40]=park_word (u32).
     // Freed explicitly only after `pool_wait` joins every published job; error/timeout paths exit
     // directly via `_exit` so a running worker can never observe a freed `st`.

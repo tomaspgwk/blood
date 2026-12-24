@@ -15,6 +15,12 @@
 /// waiting. And a holder that sleeps in a call the runtime was not told about keeps its token, for which the
 /// pool lends another while that holds up the queue ([[pool_lent_due]]). What is over the limit once a loan
 /// ends goes back at the end of a job.
+///
+/// Where the pool may use every CPU the process has, a job that computes past [[POOL_HOG_QUANTUM_NS]] stops
+/// counting against the limit ([[pool_hog_scan]]). It goes on where it is, its thread asks the host for long
+/// turns ([[thread_set_turn]]), and the pool keeps a full width for everything else, so neither short jobs
+/// nor jobs that wait queue up behind long ones. A narrower pool never does that: more threads than its
+/// width would use more CPUs than it was given.
 namespace std.rt;
 
 @derive(Copy)
@@ -52,6 +58,28 @@ priv shareable extern service ThreadClockSys {
     @target(os = "macos") fn task_right() -> u32 = "task_self_trap";
     @target(os = "macos") fn drop_right(task: u32, right: u32) -> i32 = "mach_port_deallocate";
     @target(os = "macos") fn basic_info(thread: u32, flavor: i32, mut info: ThreadBasicInfo, mut words: u32) -> i32 = "thread_info";
+}
+
+/// How long a turn of a thread lasts under Linux's fair scheduler.
+@target(os = "linux")
+priv shareable extern service ThreadTurnSys {
+    fn sched_getattr(nr: i64, ...tid: i64, mut attr: LinuxSchedAttr, bytes: i64, flags: i64) -> i64 = "syscall";
+    fn sched_setattr(nr: i64, ...tid: i64, mut attr: LinuxSchedAttr, flags: i64) -> i64 = "syscall";
+}
+
+/// Linux's first version of `struct sched_attr`. For a thread under `SCHED_OTHER`, `runtime` is the turn it
+/// asks for since Linux 6.12 (`0`: the default), and ignored before.
+@derive(Copy)
+@repr(C)
+priv struct LinuxSchedAttr {
+    size: u32 = 48,
+    policy: u32 = 0,
+    flags: u64 = 0,
+    nice: i32 = 0,
+    priority: u32 = 0,
+    runtime: u64 = 0,
+    deadline: u64 = 0,
+    period: u64 = 0,
 }
 
 /// Darwin's `thread_basic_info`.
@@ -198,11 +226,16 @@ pub const POOL_DEEP_PARKED_OFF: u64 = 37504;
 /// Total held count is `popcount(mask)`, so every take, retake, and release updates slot ownership
 /// and the global count in one atomic CAS with no intermediate busy state (immune to step-budget or
 /// `@export` traps mid-transition). Shares its 128-byte cache line (`37632..37760`) with nothing but
-/// `POOL_LENT_OFF`.
+/// `POOL_LENT_OFF`, `POOL_HOGS_OFF` and `POOL_CPUS_OFF`.
 pub const POOL_P_MASK_OFF: u64 = 37632;
 /// Tokens on loan beyond `POOL_TARGET_OFF` ([[pool_lent_due]]). Written only by the rescue thread. It
 /// shares the token mask's line because whoever reads it reads the mask too.
 priv const POOL_LENT_OFF: u64 = 37640;
+/// How many token holders compute past [[POOL_HOG_QUANTUM_NS]], at most `POOL_TARGET_OFF`: the limit grows by
+/// as many ([[pool_p_limit_on]]). Written only by the rescue thread.
+priv const POOL_HOGS_OFF: u64 = 37648;
+/// The CPUs the process could run on when the pool started. `0` on a page nobody started.
+priv const POOL_CPUS_OFF: u64 = 37656;
 /// Active detached workers (`slot >= 1`) currently scanning for work (never incremented by slot 0).
 /// Throttled by `2 * searching < target`; isolated on its own 128-byte cache line (`37760..37888`).
 priv const POOL_SEARCHING_OFF: u64 = 37760;
@@ -314,6 +347,16 @@ priv const ST_MOVES: u64 = 40;
 priv const ST_CPU_NS: u64 = 48;
 /// The CPU clock of the slot's thread ([[thread_cpu_clock]]), or `0` while the rescue thread looks by it.
 priv const ST_CPU_CLOCK: u64 = 56;
+/// `ST_COMPLETED + ST_TAKEN` when [[pool_hog_scan]] last saw it change, and when that was (`0`: the slot
+/// held no token).
+priv const ST_HOG_MOVES: u64 = 64;
+priv const ST_HOG_SINCE_NS: u64 = 72;
+/// The thread whose turns [[pool_hog_scan]] made long, or `0`.
+priv const ST_HOG_TID: u64 = 80;
+/// How long a job computes before its token stops counting against the limit ([[pool_hog_scan]]).
+priv const POOL_HOG_QUANTUM_NS: u64 = 2_000_000;
+/// The turn a thread asks for while its job computes on: the longest one Linux grants.
+priv const POOL_HOG_TURN_NS: u64 = 100_000_000;
 /// How long the rescue thread lets pass between two samples of the token holders ([[pool_lend]]). It may be
 /// a little over twice that while no job is queued, when nobody takes a token that is on loan.
 priv const POOL_LEND_EVERY_NS: u64 = 200_000_000;
@@ -2245,12 +2288,14 @@ priv fn pool_target_on(page: u64) -> u64 {
     if t != 0 { t } else { std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire) }
 }
 
-/// How many tokens may be held on `page`: the target plus what is on loan. [[pool_width]] answers the
-/// target alone, so no program ever sizes itself by a loan that goes back.
+/// How many tokens may be held on `page`: the target plus what is on loan and what hogs hold.
+/// [[pool_width]] answers the target alone, so no program ever sizes itself by a loan that goes back.
 @inline
 @overflow(wrap)
 priv fn pool_p_limit_on(page: u64) -> u64 {
-    pool_target_on(page) + std.rt.atomic_load_at<u64>(page + POOL_LENT_OFF, .Acquire)
+    pool_target_on(page)
+        + std.rt.atomic_load_at<u64>(page + POOL_LENT_OFF, .Acquire)
+        + std.rt.atomic_load_at<u64>(page + POOL_HOGS_OFF, .Acquire)
 }
 
 /// Wrapping 64-bit addition for generation counters updated inside `@overflow(trap)` helpers.
@@ -3544,11 +3589,35 @@ priv fn thread_look(clock: u64) -> (u64, bool) {
     }
 }
 
+/// The kernel's id of the thread with CPU clock `clock` on Linux: the complement of what the clock id holds
+/// above its three low bits.
+@inline
+priv fn linux_clock_tid(clock: u64) -> i32 { (clock.to_u32().to_i32() >> 3) ^ -1 }
+
+/// Asks the host to give thread `tid` turns of `turn_ns` (`0`: the usual ones). Whether it took the request.
+///
+/// A long turn takes no CPU time from anyone. It spares the caches of threads that compute beside each other,
+/// and a thread that wakes with a shorter turn goes first. Leaves alone a thread the program moved off the
+/// default policy, and does nothing where the host has no such knob.
+@cold
+priv fn thread_set_turn(tid: i32, turn_ns: u64) -> bool {
+    if std.os.target_os() != 0u8 || tid <= 0 { return false }
+    // `SYS_sched_setattr` and `SYS_sched_getattr`, on x86-64 and on arm64.
+    let arch: u64 = resolve_host_cpu_word();
+    let (set, get): (i64, i64) = if arch == 1u64 { (314, 315) } else if arch == 2u64 { (274, 275) } else { return false };
+    let attr = LinuxSchedAttr {};
+    provide { ThreadTurnSys } {
+        if ThreadTurnSys.sched_getattr(get, tid.to_i64(), mut attr, 48, 0) != 0 || attr.policy != 0 { return false }
+        attr.size = 48;
+        attr.runtime = turn_ns;
+        ThreadTurnSys.sched_setattr(set, tid.to_i64(), mut attr, 0) == 0
+    }
+}
+
 /// The second half of [[thread_look]] on Linux. `false` when the system does not say.
 priv fn linux_thread_ready(clock: u64) -> bool {
     if std.os.target_os() != 0u8 { return false }
-    // Above its three low bits a thread's clock id is the complement of the kernel's thread id.
-    let tid: i32 = (clock.to_u32().to_i32() >> 3) ^ -1;
+    let tid: i32 = linux_clock_tid(clock);
     // `tid (name) state ..`, where the name may hold any character.
     let stat: str = provide { std.os.Libc } { std.sys.telemetry_read_small("/proc/self/task/$tid/stat") };
     let name_end: u64 = stat.rfind(")") ?? return false;
@@ -3813,6 +3882,66 @@ priv fn pool_clotmon_rearm_if_disarmed(page: u64) {
     }
 }
 
+/// Gives the thread in the stats line `st` its usual turns back.
+@inline
+priv fn pool_hog_end(st: u64) {
+    let tid: u64 = pool_ld(st + ST_HOG_TID);
+    if tid != 0u64 {
+        pool_st(st + ST_HOG_TID, 0u64);
+        let _ = thread_set_turn(tid.to_i32(), 0)
+    }
+}
+
+/// Finds the hogs: slots that hold a token and for [[POOL_HOG_QUANTUM_NS]] ended no job, took no token and
+/// were in no wait the runtime knows. Raises the limit by their number, which is at most the target, so a
+/// program that only computes runs at most twice as many threads as its width. A pool narrower than the
+/// CPUs it could run on has no hogs.
+///
+/// It looks whether or not a job waits: the next one then finds a token free, not a scan to wait for.
+@overflow(wrap)
+priv fn pool_hog_scan(page: u64, now_ns: u64) {
+    let hogs: u64 = 0;
+    let target: u64 = pool_target_on(page);
+    let cpus: u64 = pool_ld(page + POOL_CPUS_OFF);
+    let narrow: bool = cpus == 0u64 || target < cpus;
+    for s: u64 in 0u64..std.num.min(pool_ld(page + POOL_SPAWNED_OFF), POOL_MAX_SLOTS) {
+        let st: u64 = pool_slot_stats_addr(page, s);
+        if st == 0u64 { continue }
+        if narrow || !pool_slot_chunk_ready(page, s) || !pool_slot_holds_p(page, s)
+            || (pool_ld(page_deque_at(page, s) + DQ_BLK_GEN) & 1u64) != 0u64
+        {
+            if pool_ld(st + ST_HOG_SINCE_NS) != 0u64 { pool_st(st + ST_HOG_SINCE_NS, 0u64) }
+            pool_hog_end(st);
+            continue
+        }
+        let moves: u64 = pool_ld(st + ST_COMPLETED) + pool_ld(st + ST_TAKEN);
+        let since: u64 = pool_ld(st + ST_HOG_SINCE_NS);
+        if since == 0u64 || moves != pool_ld(st + ST_HOG_MOVES) {
+            pool_st(st + ST_HOG_MOVES, moves);
+            pool_st(st + ST_HOG_SINCE_NS, now_ns);
+            pool_hog_end(st)
+        } else if sub_sat_u64(now_ns, since) >= POOL_HOG_QUANTUM_NS {
+            hogs = hogs + 1u64;
+            if pool_ld(st + ST_HOG_TID) == 0u64 {
+                let clock: u64 = pool_ld(st + ST_CPU_CLOCK);
+                if clock != 0u64 && std.os.target_os() == 0u8 {
+                    let tid: i32 = linux_clock_tid(clock);
+                    if thread_set_turn(tid, POOL_HOG_TURN_NS) { pool_st(st + ST_HOG_TID, tid.to_u64()) }
+                }
+            }
+        }
+    }
+    let due: u64 = std.num.min(hogs, target);
+    let had: u64 = pool_ld(page + POOL_HOGS_OFF);
+    if due != had {
+        std.rt.atomic_store_at<u64>(page + POOL_HOGS_OFF, due, .SeqCst);
+        // The next pass, asked for here, puts the new tokens to use.
+        if due > had && pool_any_work_on(page) {
+            std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, .SeqCst)
+        }
+    }
+}
+
 /// Inner rescue loop executed inside [[pool_rescue_main]]'s outer `rt_try_run` firewall.
 @overflow(wrap)
 priv fn pool_rescue_loop(page: u64) {
@@ -4074,6 +4203,7 @@ priv fn pool_rescue_loop(page: u64) {
             cm_disarmed = !keep_armed;
             let want_preempt: bool = queued && p_held != 0u64;
             pool_preempt_scan(page, now_ns, want_preempt);
+            pool_hog_scan(page, now_ns);
             if tick.armed {
                 cm_sleep = pool_clotmon_sleep_ns(now_ns, tick);
                 if queued && (cm_sleep == 0u64 || cm_sleep > POOL_PREEMPT_QUANTUM_NS) {
@@ -4291,6 +4421,7 @@ priv fn pool_rescue_main(page: u64) -> u64 {
         std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 0, std.sync.Ordering.SeqCst);
         std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, 0, std.sync.Ordering.SeqCst);
         std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, .SeqCst);
+        std.rt.atomic_store_at<u64>(page + POOL_HOGS_OFF, 0, .SeqCst);
         // Stay alive in state 2 running minimal reaping/replacement/deferred-spawn until pool
         // shutdown (`POOL_RESCUE_STATE_OFF != 2`) or clean return; exiting on a trap cap would
         // leave channel receivers and mutex contenders parked on independent futexes without a
@@ -4311,6 +4442,7 @@ priv fn pool_rescue_main(page: u64) -> u64 {
     std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 0, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, 0, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, .SeqCst);
+    std.rt.atomic_store_at<u64>(page + POOL_HOGS_OFF, 0, .SeqCst);
     let _ = rt_try_run(rt_job_parts_fn(|| -> () { worker_teardown(true) }));
     if rt_state_get(STATE_ARENA_BASE) != 0 {
         let _ = rt_try_run(rt_job_parts_fn(|| -> () { worker_teardown(false) }))
@@ -5474,6 +5606,8 @@ priv fn pool_start_init_body(page: u64, cpus: u64, limit: u64, quota_cpus: u64, 
     } else { false };
     std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 0, std.sync.Ordering.SeqCst);
     pool_st(page + POOL_LENT_OFF, 0);
+    pool_st(page + POOL_HOGS_OFF, 0);
+    pool_st(page + POOL_CPUS_OFF, cpus);
     let width: u64 = if slot0_ok { cap } else { 1 };
     let base_target: u64 = if slot0_ok { std.num.min(base_want, cap) } else { 1 };
     let target: u64 = if slot0_ok { std.num.min(want, cap) } else { 1 };

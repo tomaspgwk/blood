@@ -114,20 +114,24 @@ pub fn linux_futex_nr_from_word(word: u64) -> Option<i64> {
     }
 }
 
-/// Resolves Linux `SYS_futex` from `std.rt.host_cpu_word()` or `std.os.host_arch_raw()` without
-/// falling back to `x86_64` or caching a failed/unknown probe. `blood` 0.0.9 exposes only
+/// `std.rt.host_cpu_word()`, asking the host when this thread has no valid one yet. `0` when the host does not say:
+/// nothing falls back to `x86_64` or caches a failed probe. `blood` 0.0.9 exposes only
 /// compile-time OS queries (`@target(os = ...)`, `std.os.target_os()`), not a target arch.
-priv fn resolve_linux_futex_nr() -> Option<i64> {
-    let cached: Option<i64> = linux_futex_nr_from_word(std.rt.host_cpu_word());
-    if cached is Option.Some { return cached }
+priv fn resolve_host_cpu_word() -> u64 {
+    let cached: u64 = std.rt.host_cpu_word();
+    if cached == 1u64 || cached == 2u64 { return cached }
     match std.os.host_arch_raw() {
         Option.Some(arch) => {
-            std.rt.set_host_cpu_word(if arch is std.os.CpuArch.Aarch64 { 2u64 } else { 1u64 });
-            Option<i64>.Some(linux_futex_nr(arch))
+            let word: u64 = if arch is std.os.CpuArch.Aarch64 { 2u64 } else { 1u64 };
+            std.rt.set_host_cpu_word(word);
+            word
         },
-        Option.None => Option<i64>.None,
+        Option.None => 0u64,
     }
 }
+
+/// Resolves Linux `SYS_futex` through [[resolve_host_cpu_word]].
+priv fn resolve_linux_futex_nr() -> Option<i64> { linux_futex_nr_from_word(resolve_host_cpu_word()) }
 
 /// Classifies Linux `syscall(SYS_futex, FUTEX_WAIT_PRIVATE, ...)` return value `rc` and `errno`.
 pub fn classify_linux_futex_wait(rc: i64, err: i32) -> WaitOutcome {

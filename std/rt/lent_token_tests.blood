@@ -440,3 +440,127 @@ test "the pool lends one token more than it has stalled holders, and only for on
         })?
     }
 }
+
+/// A page of `target` tokens where the first `held` slots hold one, and the caller frees it.
+priv fn lent_page(target: u64, held: u64) -> u64 {
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    pool_st(page + POOL_WIDTH_OFF, 16)
+    pool_st(page + POOL_SPAWNED_OFF, 16)
+    pool_st(page + POOL_TARGET_OFF, held)
+    for slot in 0..held { assert pool_p_take(page, slot) }
+    pool_st(page + POOL_TARGET_OFF, target)
+    pool_st(page + POOL_CPUS_OFF, target)
+    page
+}
+
+test "a job that computes past the quantum stops counting against the limit" {
+    let page = lent_page(4, 4)
+    defer rt_free(page)
+    let q = POOL_HOG_QUANTUM_NS
+    pool_hog_scan(page, q)
+    pool_hog_scan(page, 2 * q - 1)
+    assert pool_p_limit_on(page) == 4 && pool_p_free(page) == 0
+    // Slot 3 ended a job, so three hogs leave three tokens for the next jobs, before any of them waits.
+    pool_stat_completed_inc(page, 3)
+    pool_hog_scan(page, 2 * q)
+    assert pool_ld(page + POOL_HOGS_OFF) == 3 && pool_p_free(page) == 3
+    assert pool_target_on(page) == 4
+}
+
+test "a hog counts again once it ends its job, waits or gives its token back" {
+    let page = lent_page(4, 4)
+    defer rt_free(page)
+    let q = POOL_HOG_QUANTUM_NS
+    pool_hog_scan(page, q)
+    pool_hog_scan(page, 2 * q)
+    assert pool_ld(page + POOL_HOGS_OFF) == 4
+    pool_stat_completed_inc(page, 0)
+    assert pool_p_give(page, 1)
+    pool_st(page_deque_at(page, 2) + DQ_BLK_GEN, 1)
+    pool_hog_scan(page, 2 * q + 1)
+    assert pool_ld(page + POOL_HOGS_OFF) == 1
+    // Slot 1 took a token for another job: it starts over.
+    assert pool_p_take(page, 1)
+    pool_hog_scan(page, 3 * q)
+    assert pool_ld(page + POOL_HOGS_OFF) == 1
+}
+
+test "hogs raise the limit to twice the target at most" {
+    let page = lent_page(2, 7)
+    defer rt_free(page)
+    pool_hog_scan(page, POOL_HOG_QUANTUM_NS)
+    pool_hog_scan(page, 2 * POOL_HOG_QUANTUM_NS)
+    assert pool_ld(page + POOL_HOGS_OFF) == 2 && pool_p_limit_on(page) == 4 && pool_p_over(page)
+}
+
+test "a pool narrower than its CPUs has no hogs, so it never runs more threads than its width" {
+    let page = lent_page(4, 4)
+    defer rt_free(page)
+    pool_hog_scan(page, POOL_HOG_QUANTUM_NS)
+    pool_hog_scan(page, 2 * POOL_HOG_QUANTUM_NS)
+    assert pool_p_limit_on(page) == 8
+    // The controller narrows it.
+    pool_st(page + POOL_TARGET_OFF, 3)
+    pool_hog_scan(page, 3 * POOL_HOG_QUANTUM_NS)
+    assert pool_p_limit_on(page) == 3
+    // Nobody started this page.
+    pool_st(page + POOL_TARGET_OFF, 4)
+    pool_st(page + POOL_CPUS_OFF, 0)
+    pool_hog_scan(page, 4 * POOL_HOG_QUANTUM_NS)
+    assert pool_p_limit_on(page) == 4
+}
+
+/// The turn the calling thread asked for, `0` for the usual one, where the host tells.
+priv fn lent_own_turn() -> Option<u64> {
+    if std.os.target_os() != 0 { return .None }
+    let clock = thread_cpu_clock()
+    let get: i64 = if resolve_host_cpu_word() == 1 { 315 } else { 275 }
+    let attr = LinuxSchedAttr {}
+    let rc = provide { ThreadTurnSys } { ThreadTurnSys.sched_getattr(get, linux_clock_tid(clock).to_i64(), mut attr, 48, 0) }
+    if rc == 0 && attr.policy == 0 { .Some(attr.runtime) } else { .None }
+}
+
+test "a thread gets long turns while its job computes and its usual ones after" {
+    let .Some(usual) = lent_own_turn() else { return }
+    let page = lent_page(4, 1)
+    defer rt_free(page)
+    let st = pool_slot_stats_addr(page, 0)
+    pool_st(st + ST_CPU_CLOCK, thread_cpu_clock())
+    let q = POOL_HOG_QUANTUM_NS
+    pool_hog_scan(page, q)
+    assert lent_own_turn() == .Some(usual)
+    pool_hog_scan(page, 2 * q)
+    // Linux tells and takes a turn since 6.12.
+    if usual != 0 { assert lent_own_turn() == .Some(POOL_HOG_TURN_NS) }
+    pool_stat_completed_inc(page, 0)
+    pool_hog_scan(page, 3 * q)
+    assert lent_own_turn() == .Some(usual) && pool_ld(st + ST_HOG_TID) == 0
+}
+
+/// Whether a job queued behind `width()` jobs that compute runs while they do.
+priv fn lent_runs_beside_hogs() -> bool needs { std.tasks.Tasks } {
+    let go = std.sync.Atomic.new(false)
+    scope {
+        let hogs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for _ in 0..std.tasks.Tasks.width() {
+            let t = fork { lent_spins_until(|| -> bool { go.load(.Acquire) }) }
+            hogs.push_linear(move t)
+        }
+        let short = fork { go.store(true, .Release) }
+        let ok = lent_spins_until(|| -> bool { go.load(.Acquire) })
+        for t in move hogs { ok = t.join_ok() && ok }
+        short.join_ok()
+        ok
+    }
+}
+
+@timeout(ms: 30000)
+test "a queued job runs while every slot and the owner compute" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !lent_threads_ok() { return }
+        let n = std.tasks.Tasks.width()
+        if n < pool_ld(pool_at(POOL_CPUS_OFF)) { return }
+        assert lent_runs_beside_hogs() && std.tasks.Tasks.width() == n
+    }
+}
