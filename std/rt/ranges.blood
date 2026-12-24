@@ -185,8 +185,11 @@ pub fn ranges_leave(at: u64, count: u64, walk: u64) -> u64 {
         rt_store_u64(walk, WALK_END, lo)
     }
     if range_len(range_word(mine)) == 0 && !ranges_worth(at, count) { return WALK_LEFT }
-    // How long the others took says nothing about items that wait.
-    range_word_set(mine + RG_COST, 0);
+    // How long others took says nothing about items that wait. What this one did before it had to is the least that
+    // each needs, if that took long enough to tell.
+    let did: u64 = lo + rt_load_u64(walk, WK_STEP) - hi;
+    let spent: u64 = std.rt.monotonic_ns() - rt_load_u64(walk, WK_SINCE);
+    range_word_set(mine + RG_COST, if spent < RANGE_SURE_NS { 0 } else { spent * RANGE_COST_ITEMS / did + 1 });
     rt_store_u64(walk, WK_SLOT, WALK_LEFT);
     slot
 }
