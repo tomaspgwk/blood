@@ -41,7 +41,45 @@ to the same CPUs (`taskset`, `run-cgroup.sh`).
 | Rule | State |
 |---|---|
 | 1, 5 | Kept |
-| 2 | Broken past `Tasks.carrier_limit()`: a task that waits holds an OS thread, so further tasks queue. Needs continuations (`std/rt/cont.blood`, `compiler/llvm/cont_split.blood`) behind `fork`. |
-| 3 | Kept where the pool covers its CPUs (`pool_hog_scan`). Its cost to a program that only computes is not settled: measure on an idle host. Not kept in a narrower pool, which includes a container with a CPU quota: that needs a task to give its thread back while it computes. |
+| 2 | Kept on x86-64 Linux for each wait of a task on a pool worker, except the waits in "Limits". Broken on other targets past `Tasks.carrier_limit()`: a task that waits holds an OS thread there, so further tasks queue. |
+| 3 | Kept where the pool covers its CPUs: the pool lets one more task run, and the host shares the CPUs. In a narrower pool on x86-64 Linux a computing task stands still for each task that waits for a CPU, and only for as long as one waits (`std/rt/turns.blood`). Not kept in a narrower pool on other targets, or when the program handles `SIGURG` itself. |
 | 4 | Kept |
-| 6 | The analysis exists (`compiler/bir/suspends.blood`). Nothing uses it by default. |
+| 6 | Kept. A task can wait at any call, so nothing infers or marks what may suspend. The compiler infers which scopes need no cancel state of their own (`compiler/check/conc/lone.blood`). |
+
+A rival still wins, or draws, in these cases (measured 2026-12-24 on a 24-CPU Ryzen AI 9 HX 370):
+
+- `w2` on 4 and 8 CPUs: Blood takes 2 to 9 % more time than Rayon. `w1` on 4 and 8 CPUs is a draw.
+- Six chains of four stages that each compute, thus as many jobs as CPUs: Blood takes 38 % more time than Go with
+  500 ns per item and a channel of 1, and 15 % more with 20 us per item and a channel of 64. With four chains Blood
+  is faster.
+
+## Limits
+
+These waits hold their thread. They do not hold a CPU or a place in the pool, but each uses one of
+`Tasks.carrier_limit()` threads:
+
+- a wait for a contended `Mutex`
+- `wait_any` without a deadline
+- a blocking system call, which includes socket and pipe IO
+- each wait below a C frame, for example in a callback that C calls
+
+## Rules for code in the runtime and the compiler
+
+- A task can continue on a different thread after each wait. Do not keep the address or the value of a
+  thread-local across a call that can wait. `rt_tls_addr` gives the correct address only at the point of the call.
+- A new `std.rt` function that a task can reach, and that reaches a C call, must be in `RT_PROCESS_BOUNDARIES`
+  (`compiler/query/closed_bundle.blood`). If it is not, programs that use only `Tasks.Deterministic` stop running
+  in the VM and ask for the `.Scheduler` capability. The list is part of the compiler, so build a new compiler
+  before you run the tests.
+- `std.rt` calls functions that only the compiler of this tree emits (`__blood_stack_switch`). The pinned seed
+  compiler (`.github/release/seed.json`) cannot build this tree.
+- Code that reads or moves the bottom of a deque must close the lane of its thread first (`lane_shut`).
+- The turn signal can stop a thread at any instruction, also when it holds a lock, for up to `TURN_MAX_NS`. Its
+  handler must not take a lock and must not allocate memory.
+- The compiler orders the fields of a struct as it likes. When the runtime writes a field by address, get the
+  address from the struct, not from a constant offset.
+
+## Measurement
+
+Performance cores and efficiency cores of one CPU differ by a factor of two. Run the programs that you compare in
+turn, on an idle host, and compare medians.
