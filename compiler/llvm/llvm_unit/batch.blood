@@ -284,6 +284,13 @@ pub fn leaf_weight(f: BirFunction) -> u64 {
     n
 }
 
+/// Whether `f` is a small body without a loop that takes a closure, as a wrapper that hands it on. Its cost is not
+/// its own: while it is out of line, the caller's captures stay in memory and nobody below knows the closure's code.
+pub fn hands_closure_on(f: BirFunction, types: [BirTypeNode]) -> bool {
+    f.params.any(|p| p.ty.to_u64() < types.len && types[p.ty.to_u64()] is BirTypeNode.Closure)
+        && leaf_weight(f) <= INLINE_LEAF_MAX && !leaf_has_loop(f)
+}
+
 /// Whether `f` has a loop (`loop_origin` or CFG backedge via 3-color DFS).
 pub fn leaf_has_loop(f: BirFunction) -> bool {
     let nb = f.blocks.len()
@@ -650,8 +657,8 @@ priv fn unit_frame_address_def(callees: Vec<UnitCallee>) -> Option<u32> {
     unit_callee_def(callees, { name => unit_name_is_frame_address(name) })
 }
 
-/// Emit every attached leaf as `available_externally`: forced `@inline(always)` and fixed-array
-/// SROA leaves (`<= 128` w-ops) get `alwaysinline`; soft `@inline`, pure Tier 0 (`<= 14` w-ops)
+/// Emit every attached leaf as `available_externally`: forced `@inline(always)`, fixed-array
+/// SROA leaves (`<= 128` w-ops) and [[hands_closure_on]] ones get `alwaysinline`; soft `@inline`, pure Tier 0 (`<= 14` w-ops)
 /// and Tier 1 (`<= 40` w-ops) get `inlinehint`, so LLVM's `-O3` cost model rather than
 /// `AlwaysInliner` weighs every unannotated copy; Tier 2 (`41..96` w-ops) uses `InlineAttr.Auto`.
 priv fn emit_unit_leaves(
@@ -693,7 +700,7 @@ priv fn emit_unit_leaves(
         let labi = for_function(m, mut e.memo.abi, lf)
         let lown = match move lf.counted { Option.Some(value) => value, Option.None => fail Malformed { at: 4 } }
         lf.counted = Option<FnOwnership>.None
-        let inline_attr: InlineAttr = if lf.always_inline { InlineAttr.Always } else if lf.inline_hint { InlineAttr.Hint } else if weight <= ARRAY_PLACE_INLINE_LINE && takes_array_place(lf, m, labi) { InlineAttr.Always } else if weight <= INLINE_LEAF_MAX { InlineAttr.Hint } else { InlineAttr.Auto }
+        let inline_attr: InlineAttr = if lf.always_inline { InlineAttr.Always } else if lf.inline_hint { InlineAttr.Hint } else if (weight <= ARRAY_PLACE_INLINE_LINE && takes_array_place(lf, m, labi)) || hands_closure_on(lf, m.types.view_of()) { InlineAttr.Always } else if weight <= INLINE_LEAF_MAX { InlineAttr.Hint } else { InlineAttr.Auto }
         e.out = ""
         let lns: Vec<u32> = if fn_may_read_never_static(lf) { buf_never_static_roots(lf, m.types.view_of(), no_buf, 0, clean) } else { Vec.new() }
         // Scope Apple Mach-O's `"."` `DW_AT_comp_dir` placeholder strictly to the compile unit:

@@ -64,6 +64,16 @@ priv fn emit_thread_attach_if_nz(mut out: str, mut fe: FnEmitter, rt_mode: RtMod
     emit_ir1(mut out, fe, "  %ata_nz_~n = icmp ne i64 ~0, 0\n  br i1 %ata_nz_~n, label %ata_do_~n, label %ata_done_~n\nata_do_~:  call void @__blood_arena_thread_attach()\n  br label %ata_done_~n\nata_done_~:", n, v)
 }
 
+/// An `rt_alloc` that takes a task box this thread kept ([[std.rt.task_box_free]]) where LLVM finds the size to
+/// be the constant [[std.rt.TASK_BOX_KEPT_BYTES]], and calls `malloc` everywhere else.
+priv fn rt_alloc_task_box(mut out: str, mut fe: FnEmitter, c: FnCtx, n: u64, size: str, dst: str) {
+    fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tls))
+    fe.traps.sites.push(decl_row("@llvm.is.constant.i64", "declare i1 @llvm.is.constant.i64(i64)"))
+    emit_ir2(mut out, fe, "  %rtac_~n = call i1 @llvm.is.constant.i64(i64 ~0)\n  %rtae_~n = icmp eq i64 ~0, ~1\n  %rtab_~n = and i1 %rtac_~n, %rtae_~n\n  br i1 %rtab_~n, label %rta_box_~n, label %rta_host_~n\nrta_box_~:", n, size, ir_id("", std.rt.TASK_BOX_KEPT_BYTES))
+    emit_ir2(mut out, fe, "  %rtat_~n = ~0\n  %rtah_~n = getelementptr i8, ptr %rtat_~n, i64 ~1\n  %rtak_~n = load ptr, ptr %rtah_~n, align 8\n  %rtan_~n = icmp eq ptr %rtak_~n, null\n  br i1 %rtan_~n, label %rta_host_~n, label %rta_take_~n~T\nrta_take_~:", n, rt_tls_addr_call(c.rt_mode, c.target, "@__blood_rt_tls"), ir_id("", std.rt.TLS_TASK_BOX))
+    emit_ir2(mut out, fe, "  %rtax_~n = load ptr, ptr %rtak_~n, align 8\n  store ptr %rtax_~n, ptr %rtah_~n, align 8\n  br label %rta_done_~n\nrta_host_~:  %rtap_~n = call noalias ptr @malloc(i64 ~0)\n  br label %rta_done_~n\nrta_done_~:  %rtar_~n = phi ptr [ %rtak_~n, %rta_take_~n ], [ %rtap_~n, %rta_host_~n ]\n  ~1 = ptrtoint ptr %rtar_~n to i64\n", n, size, dst)
+}
+
 /// `RtTls` offsets whose direct non-zero stores (`tls_set_buf_ext`, `tls_set_flags_attach`,
 /// `tls_set_buf_head_attach`, `tls_set_box16_head_attach`) attach the thread's exit hook in native
 /// `RtMode.Library`.
@@ -297,6 +307,8 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             let n = fresh_tmp(mut fe)
             if fe.ptr_width is PtrWidth.B32 {
                 emit_ir2(mut out, fe, "  %rtahi_~n = icmp ugt i64 ~0, 2147483647\n  %rtas32_~n = trunc i64 ~0 to i32\n  %rtasz_~n = select i1 %rtahi_~n, i32 -1, i32 %rtas32_~n\n  %rtap_~n = call noalias ptr @malloc(i32 %rtasz_~n)\n  ~1 = ptrtoint ptr %rtap_~n to i64\n", n, reg_ssa(fe, size), reg_ssa(fe, dst))
+            } else if rt_tls_moves(c.rt_mode, c.target) {
+                rt_alloc_task_box(mut out, mut fe, c, n, reg_ssa(fe, size), reg_ssa(fe, dst))
             } else {
                 emit_ir2(mut out, fe, "  %rtap_~n = call noalias ptr @malloc(i64 ~0)\n  ~1 = ptrtoint ptr %rtap_~n to i64\n", n, reg_ssa(fe, size), reg_ssa(fe, dst))
             }
@@ -367,10 +379,13 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
         BirOp.AtomicRmw { dst, target, val, width, op: rmw, order } => {
             let p = atom_target_ptr(mut out, mut fe, c, m, mut memo, target)?
             let (ity, al) = atom_width_ty(width)
-            let ord = atom_ord_str(atom_const_order_cached(c.f, mut fe.atom_orders, fe.at, order) ?? 4)
+            let raw_ord = atom_const_order_cached(c.f, mut fe.atom_orders, fe.at, order) ?? 4
+            let ord = if raw_ord == ATOM_ORD_ALONE { "acq_rel" } else { atom_ord_str(raw_ord) }
             let is_b = m.types[body_reg_ty(c, dst).to_u64()] is BirTypeNode.Bool
             let v = atom_in_val(mut out, mut fe, is_b, val)
-            if is_b {
+            if raw_ord == ATOM_ORD_ALONE && rt_tls_moves(c.rt_mode, c.target) && width is AtomWidth.U64 && rmw is AtomRmwOp.Add {
+                emit_ir2(mut out, fe, "  ~0 = ~1\n", 0, reg_ssa(fe, dst), atom_add_unless_alone(p, v))
+            } else if is_b {
                 let n = fresh_tmp(mut fe)
                 emit_ir4(mut out, fe, "  %atr_~n = atomicrmw ~0 ptr ~1, i8 ~2 ~3, align 1\n", n, atom_rmw_name(rmw), p, v, ord)
                 emit_ir1(mut out, fe, "  ~0 = icmp ne i8 %atr_~n, 0\n", n, reg_ssa(fe, dst))
@@ -616,11 +631,16 @@ priv fn atom_op_const_order(op: BirOp, reg: u32) -> Option<u64> {
     match op {
         BirOp.MakeEnum { dst, variant_idx, fields, .. } if dst == reg && fields.len() == 0 && variant_idx <= 4 =>
             Option<u64>.Some(variant_idx.to_u64())
-        BirOp.Const { dst, value: BirLiteral.Scalar { bits, .. } } if dst == reg && bits <= 4 =>
+        BirOp.Const { dst, value: BirLiteral.Scalar { bits, .. } } if dst == reg && bits <= ATOM_ORD_ALONE =>
             Option<u64>.Some(bits)
         _ => Option<u64>.None
     }
 }
+
+/// The order of a finished job's mark in its box (`C_ORD_ALONE` in `compiler/check/conc/unwind.blood`).
+priv const ATOM_ORD_ALONE: u64 = 5
+/// In [[AtomOrderCache]]: no single constant order. A constant one is stored as its index plus one.
+priv const ATOM_ORD_MIXED: u8 = 7
 
 priv fn atom_record_def(op: BirOp, reg: u32, bi: u64, ii: u64, mut status: Vec<u8>, mut pos: Map<u32, (u64, u64)>, mut extra: Map<u32, AtomOrderSlot>) {
     let ru = reg.to_u64()
@@ -628,10 +648,10 @@ priv fn atom_record_def(op: BirOp, reg: u32, bi: u64, ii: u64, mut status: Vec<u
         if status[ru] == 0u8 {
             match atom_op_const_order(op, reg) {
                 Option.Some(ord) => { status[ru] = (ord + 1u64).to_u8(); pos.insert(reg, (bi, ii)) }
-                Option.None => { status[ru] = 6u8 }
+                Option.None => { status[ru] = ATOM_ORD_MIXED }
             }
-        } else if status[ru] != 6u8 {
-            status[ru] = 6u8
+        } else if status[ru] != ATOM_ORD_MIXED {
+            status[ru] = ATOM_ORD_MIXED
             let _ = pos.remove(reg)
         }
     } else if extra.contains(reg) {
@@ -663,8 +683,8 @@ priv fn atom_build_order_cache(f: BirFunction, mut cache: AtomOrderCache) {
     cache.ready = true
 }
 
-/// Folds `reg` to a constant `std.sync.Ordering` index (`0..=4`) only when `reg` has a unique
-/// definition across `f`, that definition is a unit variant or scalar constant in `0..=4`, and it
+/// Folds `reg` to a constant `std.sync.Ordering` index (`0..=4`) or [[ATOM_ORD_ALONE]] only when `reg` has a
+/// unique definition across `f`, that definition is a unit variant or such a scalar constant, and it
 /// strictly dominates `at`. Any merged, reassigned, non-dominated, or dynamic ordering returns
 /// `None` so callers fall back to `seq_cst`. Populates `cache` lazily once per function.
 priv fn atom_const_order_cached(f: BirFunction, mut cache: AtomOrderCache, at: Option<InstPosition>, reg: u32) -> Option<u64> {
@@ -673,7 +693,7 @@ priv fn atom_const_order_cached(f: BirFunction, mut cache: AtomOrderCache, at: O
     let ru = reg.to_u64()
     let (def_bi, def_ii, ord): (u64, u64, u64) = if ru < cache.status.len() {
         let st = cache.status[ru]
-        if st < 1u8 || st > 5u8 { return Option<u64>.None }
+        if st < 1u8 || st >= ATOM_ORD_MIXED { return Option<u64>.None }
         let Option.Some((b, i)) = cache.pos.get_cloned(reg) else { return Option<u64>.None }
         (b, i, (st - 1u8).to_u64())
     } else {
@@ -689,6 +709,12 @@ priv fn atom_const_order_cached(f: BirFunction, mut cache: AtomOrderCache, at: O
         let dom = block_dominates_cached(f, def_bi, use_bi, mut cache.dom_scratch, mut cache.dom)
         if dom { Option<u64>.Some(ord) } else { Option<u64>.None }
     }
+}
+
+/// Adds `v` at `p` and answers what was there, on x86-64: a plain store where the word is
+/// [[std.rt.TASK_BOX_ALONE]], which counts as `0`, for then no other thread reads or writes it.
+priv fn atom_add_unless_alone(p: str, v: str) -> str {
+    "call i64 asm sideeffect \"cmpq $$$$${std.rt.TASK_BOX_ALONE}, ($$1)\\0A\\09jne 1f\\0A\\09movq $$2, ($$1)\\0A\\09xorl $${0:k}, $${0:k}\\0A\\09jmp 2f\\0A1:\\0A\\09lock xaddq $$0, ($$1)\\0A2:\", \"=&r,r,r,0,~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr $p, i64 $v, i64 $v)"
 }
 
 priv fn atom_ord_str(ord: u64) -> str {

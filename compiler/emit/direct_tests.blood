@@ -2038,7 +2038,7 @@ test "emit_direct_plan_release_leaves bounds tiny soft @inline helpers by w-ops 
 test "emit_direct_plan_release_leaves keeps direct @inline(always) uncapped and budgets transitive marked leaves" {
     let target = blood.drive_core.host_target_triple()
     let n_direct: u64 = 3u64
-    let n_deep: u64 = 10u64
+    let n_deep: u64 = 45u64
     let n_chain: u64 = 6u64
     let n_mixed: u64 = 3u64
     // Helpers in unit order: 200-w-op direct `@inline(always)` bodies, a hub, 100-w-op deep
@@ -2122,10 +2122,10 @@ test "emit_direct_plan_release_leaves keeps direct @inline(always) uncapped and 
     assert b1_names.contains(ed_pub_fname("std.vec.ai_after_soft_2"))
     assert b1_names.contains(ed_pub_fname("std.vec.ai_after_soft_3"))
     assert !b1_names.contains(ed_pub_fname("std.vec.ai_after_soft_4"))
-    // In the dedicated `DIRECT_SHARD_AI_CHAIN_MAX_WOPS` (768) pool, 7 of 10 100-w-op deep bodies fit alongside the four 2-w-op chain links.
+    // In the dedicated `DIRECT_SHARD_AI_CHAIN_MAX_WOPS` (4096) pool, 40 of 45 100-w-op deep bodies fit alongside the four 2-w-op chain links.
     let deep_n: u64 = 0u64
     for i in 0..n_deep { if b1_names.contains(ed_pub_fname("std.map.ai_deep_big_$i")) { deep_n += 1u64 } }
-    assert deep_n == 7u64
+    assert deep_n == 40u64
     assert b1_names.len() == n_direct + 4u64 + (DIRECT_SHARD_AI_CHAIN_MAX_DEPTH - 1u64) + deep_n + (DIRECT_SHARD_TIER1_MAX_DEPTH - 1u64)
 }
 
@@ -5532,7 +5532,7 @@ test "emit_direct_bucket_leaf_ids drops non-always wrappers whose @inline(always
     assert b1_names.contains(ed_pub_fname("pkg.png.core_tiny"))
     assert b1_names.contains(ed_pub_fname("pkg.png.wrap_own"))
     assert b1_names.contains(ed_pub_fname("pkg.png.ai_direct"))
-    assert !b1_names.contains(ed_pub_fname("pkg.png.deep_1"))
+    assert b1_names.contains(ed_pub_fname("pkg.png.deep_1"))
 }
 
 

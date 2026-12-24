@@ -986,6 +986,7 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     let errno_scalar = c_errno_scalar(c.target, sig.ret, errno)?
     if objc_class_of(sig) is Option.Some(cls) { c_objc_class_load(mut out, mut fe, c, m, mut memo, dst, cls)?; return }
     let is_addr = sig.kind is FfiKind.Address
+    if sig.symbol == RUN_JOB_SYM && !is_addr && rt_tls_moves(c.rt_mode, c.target) { c_run_job(mut out, mut fe, args)?; return }
     if !is_addr { invalidate_union_caps_args(mut out, fe, args) }
     if sig.kind is FfiKind.Block { c_objc_block_make(mut out, mut fe, c, m, mut memo, dst, sig, args)?; return }
     let objc_sel = objc_sel_of(sig)
@@ -1064,4 +1065,19 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
         emit_ir1(mut out, fe, "  store i64 ~0, ptr %areg_~n, align 8\n", dst.to_u64(), merged)
     }
     c_check_slot_drift(fe, c, m, mut memo, sig, slot_base)?
+}
+
+/// The body of `@blood_rt_run_job` in place of a call to it, so that LLVM sees which job a caller runs.
+priv fn c_run_job(mut out: str, mut fe: FnEmitter, args: Vec<BirCallArg>) fails { BodyGap } {
+    if args.len() != 2 { fail BodyGap { reason: "a job runs from its code and its packet" } }
+    let .ByValue { reg: code, .. } = args[0] else { fail BodyGap { reason: "a job's code is a word" } }
+    let .ByValue { reg: env, .. } = args[1] else { fail BodyGap { reason: "a job's packet is named by a word" } }
+    let n = fresh_tmp(mut fe)
+    let wm = tls_local(mut out, mut fe, "__blood_arena_wm")
+    emit_ir3(mut out, fe, "  %rjw_~n = load i64, ptr ~0, align 8\n  %rjf_~n = inttoptr i64 ~1 to ptr\n  %rje_~n = inttoptr i64 ~2 to ptr\n  %rjr_~n = call fastcc i8 %rjf_~n(ptr %rje_~n)\n", n, wm, reg_ssa(fe, code), reg_ssa(fe, env))
+    let drops = tls_local(mut out, mut fe, "__blood_arena_drops")
+    emit_ir1(mut out, fe, "  %rjd_~n = load ptr, ptr ~0, align ~p\n  %rjh_~n = icmp ne ptr %rjd_~n, null\n  br i1 %rjh_~n, label %rj_drop_~n, label %rj_wm_~n~T\nrj_drop_~:", n, drops)
+    emit_ir0(mut out, fe, "  call void @__blood_arena_restore(i64 %rjw_~n)\n  br label %rj_done_~n\nrj_wm_~:", n)
+    let back = tls_local(mut out, mut fe, "__blood_arena_wm")
+    emit_ir1(mut out, fe, "  store i64 %rjw_~n, ptr ~0, align 8\n  br label %rj_done_~n\nrj_done_~:", n, back)
 }

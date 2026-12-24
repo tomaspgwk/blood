@@ -4,7 +4,7 @@ namespace blood.emit;
 
 /// Eviction-immune Release cross-shard leaf pools: a Tier 0+1 fast pool (never consumed by
 /// marked helpers or Tier 2), an uncapped direct `@inline(always)` pool, a dedicated
-/// strictly-`@inline(always)` chain pool, a budgeted marked pool, and a Tier-2 `1/12` hot-shard
+/// `@inline(always)` chain pool (a small leaf continues a chain, one that takes a closure is as good as marked), a budgeted marked pool, and a Tier-2 `1/12` hot-shard
 /// w-op budget. `@inline(always)` on a leaf a shard member calls is the author's promise, so no
 /// count or op ceiling may drop it. Strictly-`@inline(always)` transitive chains (depth
 /// `2..=DIRECT_SHARD_AI_CHAIN_MAX_DEPTH`, clamped to `blood.link.DIRECT_LEAF_MAX_DEPTH`) draw from
@@ -36,11 +36,11 @@ pub const DIRECT_SHARD_AI_MAX_WOPS: u64 = 1024
 /// (clamped to `blood.link.DIRECT_LEAF_MAX_DEPTH`). Unmarked and soft-`@inline`
 /// leaves still stop at `DIRECT_SHARD_TIER1_MAX_DEPTH`.
 pub const DIRECT_SHARD_AI_CHAIN_MAX_DEPTH: u64 = 5
-/// Dedicated w-op budget per hot Release shard for strictly-`@inline(always)` transitive
-/// leaves (depth `2..=DIRECT_SHARD_AI_CHAIN_MAX_DEPTH`), isolated from soft-`@inline` hints
+/// Dedicated w-op budget per hot Release shard for the transitive leaves of `@inline(always)`
+/// chains (depth `2..=DIRECT_SHARD_AI_CHAIN_MAX_DEPTH`), isolated from soft-`@inline` hints
 /// so small shards (e.g. after `std-store` removes `std` units) do not evict multi-hop
 /// `@inline(always)` fast paths.
-pub const DIRECT_SHARD_AI_CHAIN_MAX_WOPS: u64 = 768
+pub const DIRECT_SHARD_AI_CHAIN_MAX_WOPS: u64 = 4096
 /// Max weighted ops for a soft `@inline` Tier-2 leaf mirrored with zero in-loop call sites.
 priv const DIRECT_SHARD_HINTED_NONLOOP_MAX_WOPS: u64 = 128u64
 /// Implicit BIR-op runtime fast paths lowered via `rt_symbol_in` (absent from `fu.refs`).
@@ -244,7 +244,7 @@ priv fn emit_direct_leaf_summary(id: blood.link.UnitId, dec: blood.link.DecodedC
     if !blood.link.direct_leaf_eligible(dec.function, dec.types) { return .None }
     let wops = blood.link.direct_leaf_op_count(dec.function)
     Option.Some { value: LeafCandSummary {
-        id, ops: wops, always_inline: dec.function.always_inline, inline_hint: dec.function.inline_hint,
+        id, ops: wops, always_inline: dec.function.always_inline || compiler.hands_closure_on(dec.function, dec.types.view_of()), inline_hint: dec.function.inline_hint,
         tier0: compiler.leaf_is_tier0(dec.function, wops),
         array_leaf: blood.link.direct_leaf_takes_array(dec.function, dec.types),
         calls: blood.link.direct_fn_call_targets(dec.function, dec.refs),

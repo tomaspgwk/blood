@@ -206,8 +206,14 @@ priv fn emit_direct_is_always(sel: LeafSelect, id: blood.link.UnitId) -> bool {
     sel.meta.get_cloned(id) is .Some(m) && (m.flags & LEAF_ALWAYS) != 0u8
 }
 
+/// Whether an `@inline(always)` chain goes on through `id`: such a leaf, or any small one it calls, as a wrapper that
+/// hands its closure on must be (`always` would splice the block, which only a call of it allows).
+priv fn emit_direct_in_chain(sel: LeafSelect, id: blood.link.UnitId) -> bool {
+    sel.meta.get_cloned(id) is .Some(m) && ((m.flags & LEAF_ALWAYS) != 0u8 || m.ops <= compiler.INLINE_LEAF_MAX)
+}
+
 /// One bucket's admitted cross-shard leaves, ordered as the Tier 0+1 fast pool, the uncapped
-/// direct `@inline(always)` pool, the dedicated strictly-`@inline(always)` chain pool, the
+/// direct `@inline(always)` pool, the dedicated chain pool ([[emit_direct_in_chain]]), the
 /// budgeted marked pool (`@inline(always)` entries before tiny soft `@inline` hints), then the
 /// Tier-2 budget. All three `@inline(always)` pools are decided first so non-`@inline(always)`
 /// split wrappers are skipped before spending any pool's count or w-op budget, and a final
@@ -274,7 +280,7 @@ priv fn emit_direct_bucket_leaf_ids(
             for ci in ai_bfs {
                 let .Some(cs) = sel.calls.get_view(all[ci].id) else { continue }
                 for sub in cs.view_of() {
-                    if sel.acyclic.contains(sub) && !own_set.contains(sub) && !ai_chain_depth.contains(sub) && emit_direct_is_always(sel, sub) && unit_by_id.get_cloned(sub) is .Some(si) && !lab.cold[si] {
+                    if sel.acyclic.contains(sub) && !own_set.contains(sub) && !ai_chain_depth.contains(sub) && emit_direct_in_chain(sel, sub) && unit_by_id.get_cloned(sub) is .Some(si) && !lab.cold[si] {
                         ai_chain_depth.insert(sub, (ad + 1u64, si)); ai_nxt.push(si)
                     }
                 }
@@ -311,7 +317,7 @@ priv fn emit_direct_bucket_leaf_ids(
         let always = (m.flags & LEAF_ALWAYS) != 0u8
         if always && rdep == 1u64 {
             ai_direct.push((ops_key, ri))
-        } else if always && ai_chain_depth.contains(rid) {
+        } else if ai_chain_depth.get_cloned(rid) is .Some((adep, _)) && adep > 1u64 {
             continue
         } else if always || (hinted && tiny) {
             // Depth 1 first, then tiny, then same clique, then ops; deeper than Tier 1 mirrors nothing.

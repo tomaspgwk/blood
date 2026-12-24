@@ -872,6 +872,7 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
         },
         key: tsym(2), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None,
     }
+    adopt_fe.rt_mode = RtMode.Library
     let adopt_body: str = ""
     state_set_op_for(mut adopt_body, mut adopt_fe, 0, 1, RtMode.Library, target)
     assert adopt_body == "  %sca_0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %scv_0 = inttoptr i64 %raw to ptr\n  store ptr %scv_0, ptr %sca_0, align 8\n  %ata_nz_0 = icmp ne i64 %raw, 0\n  br i1 %ata_nz_0, label %ata_do_0, label %ata_done_0\nata_do_0:\n  call void @__blood_arena_thread_attach()\n  br label %ata_done_0\nata_done_0:\n"
@@ -1402,6 +1403,21 @@ test "tiered cross-shard leaf attrs assign alwaysinline only to @inline(always),
     explicit.always_inline = true
     let ir_explicit = emit_fn_unit(unit_input_with_leaves(base_in.clone(), [UnitLeaf { sym: callee_sym.clone(), function: explicit }]))?
     assert ir_explicit.contains("define available_externally fastcc noundef i8 $callee_sym() alwaysinline memory(none) #0 {") && !ir_explicit.contains("$callee_sym() inlinehint")
+}
+
+test "a small body without a loop that takes a closure is a wrapper that hands it on" {
+    let w = three_fn_wire(42, false)
+    let types: [BirTypeNode] = [BirTypeNode.Scalar { scalar: BirScalar.U8 }, BirTypeNode.Closure { params: [], ret: 0u32 }]
+    let small = test_leaf_ops(w.module.functions[2].function.clone(), 3)
+    small.params = [BirParam { name: "job", slot: 0, ty: 1, convention: ParamConvention.Read }]
+    let plain = small.clone()
+    plain.params[0].ty = 0
+    let looped = small.clone()
+    looped.blocks[0].loop_origin = Option.Some(1u32)
+    let large = test_leaf_ops(small.clone(), INLINE_LEAF_MAX)
+
+    assert hands_closure_on(small, types)
+    assert !hands_closure_on(plain, types) && !hands_closure_on(looped, types) && !hands_closure_on(large, types)
 }
 
 test "mirrored available_externally leaf keeps !prof branch weights, memory attrs, and dedupes across metadata bases" {
