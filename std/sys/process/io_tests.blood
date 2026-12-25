@@ -576,7 +576,11 @@ priv fn io_test_probe_block_token() -> std.rt.BlockToken {
     tok
 }
 
+@overflow(wrap)
 priv fn io_test_check_blocking_entries() -> i32 {
+    // Below a C frame a job waits on its thread, where the entries count.
+    std.rt.task_tls_write(std.rt.TLS_C_FRAMES, std.rt.task_tls_read(std.rt.TLS_C_FRAMES) + 1)
+    defer std.rt.task_tls_write(std.rt.TLS_C_FRAMES, std.rt.task_tls_read(std.rt.TLS_C_FRAMES) - 1)
     provide { std.sys.SystemProcess } {
         let single_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
             stdin: .Null,
@@ -1062,8 +1066,14 @@ test "IoChild wait_within handles post-EOF exit, still-live child, zero timeout,
         }
     }
 
-    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
-    assert io_test_fd_count()? == fds_before
+    // The pool reads the limits of its host beside the jobs, from files it closes again.
+    let end: u64 = std.rt.monotonic_ns() + 5_000_000_000
+    let all_closed: bool = loop {
+        if io_test_fd_count()? == fds_before && (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before { break true }
+        if std.rt.monotonic_ns() >= end { break false }
+        std.rt.pool_yield_now()
+    }
+    assert all_closed
 }
 
 test "IoChild wait_within caps wait slice by remaining command budget and fails TimedOut" {
