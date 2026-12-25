@@ -37,10 +37,13 @@ priv fn feed(raw: i32, bytes: [u8], times: u64, pause_us: u64) -> bool needs { s
     true
 }
 
-/// Whether the running program lets a job leave its thread at all: no build with a memory check or lockdep does.
-priv fn jobs_leave() -> bool {
-    let page = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0)
-    page != 0 && stack_lot_wanted(page) != 0
+/// Whether the running program lets a job leave its thread at all: no build with a memory check or lockdep does. A job
+/// has to look, as the test's own thread never can.
+priv fn jobs_leave() -> bool needs { std.tasks.Tasks } {
+    scope {
+        let t: std.tasks.Task<bool, std.tasks.NoError> = fork { stack_lot_wanted(pool_at(0)) != 0 }
+        t.join_ok()
+    }
 }
 
 test "jobs that wait for sockets need no thread of their own" {

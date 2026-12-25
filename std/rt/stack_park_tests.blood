@@ -298,7 +298,8 @@ test "jobs of a thread that lost its place get turns although every other thread
     if cpus < 4 { return }
     for _ in 0..6u64 {
         assert fresh_pool_child(cpus, 4, || -> i32 {
-            provide { std.tasks.PoolTasks, std.sys.Clock.Live } { pairs_left_behind() }
+            // With a thread for each wait, those that wake may hold every place for good.
+            provide { std.tasks.PoolTasks, std.sys.Clock.Live } { if jobs_leave() { pairs_left_behind() } else { 0 } }
         })? == 0i32
     }
 }
