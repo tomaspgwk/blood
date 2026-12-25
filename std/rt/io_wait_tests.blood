@@ -200,6 +200,92 @@ test "a socket made non-blocking after a wait fails instead of waiting, and wait
     }
 }
 
+/// Waits on a socket for something that never comes, and answers whether the wait ended as canceled. `how` picks a
+/// `recv` on `raw`, which it closes, an `accept` on `idle`, or a dial of `full`, whose backlog has no room.
+priv fn waits_until_canceled(how: u64, raw: i32, idle: std.os.Fd, full: u16) -> bool needs { std.sys.Net } {
+    try {
+        match how {
+            0 => {
+                let fd = std.os.from_raw(raw)
+                defer std.sys.Net.close_quiet(move fd)
+                let _ = std.sys.Net.recv_upto(fd, mut std.bytes.Bytes.new(), 16)?
+            }
+            1 => std.sys.Net.close(std.sys.Net.accept(idle)?)?
+            _ => std.sys.Net.close(std.sys.Net.connect(std.sys.SocketAddr.localhost(full), .None)?)?
+        }
+        false
+    } catch { std.sys.IoError { kind, .. } => kind == .Other { code: std.os.ECANCELED } }
+}
+
+test "a canceled scope ends the socket waits of more jobs than there are threads" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let threads = std.tasks.Tasks.carrier_limit()
+        let jobs = std.num.min(if jobs_leave() { threads + 20 } else { threads / 2 }, 400)
+        let idle = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move idle)
+        let full = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move full)
+        let port = std.sys.Net.local_port(full)?
+        let filler = [std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?) for _ in 0..2]
+        let pairs: Vec<(i32, i32)> = []
+        for _ in 0..(jobs + 2) / 3 { pairs.push(tcp_pair()?) }
+        let waiting = std.sync.Atomic.new<u64>(0)
+        let ended = std.sync.Atomic.new<u64>(0)
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(jobs)
+            for i in 0..jobs {
+                let raw = pairs[i / 3].1
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let _ = waiting.fetch_add(1, .AcqRel)
+                    if waits_until_canceled(i % 3, raw, idle, port) { let _ = ended.fetch_add(1, .AcqRel) }
+                }
+                all.push_linear(move t)
+            }
+            while waiting.load(.Acquire) < jobs { io_nap(200) }
+            io_nap(20_000)
+            std.tasks.scope_token().cancel()
+            for t in move all { let _ = t.join() }
+        }
+        for raw in filler { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        for (a, _) in pairs { std.sys.Net.close_quiet(std.os.from_raw(a)) }
+        assert ended.load(.Acquire) == jobs
+    }
+}
+
+test "a wait that a cancel races with ends once, and the socket serves the next reader" {
+    let rounds: u64 = 300
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (a, b) = tcp_pair()?
+        let near = std.os.from_raw(a)
+        defer std.sys.Net.close_quiet(move near)
+        let far = std.os.from_raw(b)
+        defer std.sys.Net.close_quiet(move far)
+        for round in 0..rounds {
+            let got: u64 = scope {
+                let reader: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                    let buf = std.bytes.Bytes.new()
+                    try { std.sys.Net.recv_upto(far, mut buf, 1)? } catch { std.sys.IoError { .. } => 0 }
+                }
+                let sender: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                    for _ in 0..round % 40 * 25 { spin_loop_hint() }
+                    (try std.sys.Net.send(near, b"x")) is .Ok(_)
+                }
+                if round % 3 == 0 { io_nap(50) }
+                std.tasks.scope_token().cancel()
+                let got = match reader.join() { .Ok(n) => n, .Err(_) => 0 }
+                assert sender.join() is .Ok(true)
+                got
+            }
+            // The byte that a canceled reader left is there for the next one.
+            if got == 0 {
+                let buf = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(far, mut buf, 1)? == 1
+            }
+        }
+    }
+}
+
 test "a queue of descriptors is waited for like one, until its timeout or an event" {
     let jobs: u64 = 200
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
