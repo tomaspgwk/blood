@@ -5,9 +5,12 @@ namespace std.rt;
 /// Whether this build's pool opens lanes at all. Ask it in a pool that already ran something.
 priv fn lanes_here() -> bool {
     let page = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0)
-    let lot = if page == 0 { 0 } else { stack_lot(page) }
+    let lot = lane_lot(page)
     lot != 0 && pool_ld(lot + LOT_TURN_STATE) == TURN_YES && pool_ld(page + POOL_SPAWNED_OFF) > 1
 }
+
+/// The lot of the pool at `page`. With a memory check there is none, and no lane ever opens.
+priv fn lane_lot(page: u64) -> u64 { if page == 0 { 0 } else { stack_lot(page) } }
 
 /// Runs `body` as a job of a worker, with that worker's lane open where there are lanes. Its answer, and whether the
 /// lane was open.
@@ -28,6 +31,7 @@ priv fn in_lane(body: || -> u64) -> (u64, bool) needs { std.tasks.Tasks } {
 
 /// Forks and joins until this thread's lane is open. Whether it is.
 priv fn lane_warm() -> bool needs { std.tasks.Tasks } {
+    if lane_lot(rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0)) == 0 { return false }
     for _ in 0..20_000u64 {
         let one: u64 = scope {
             let t: std.tasks.Task<u64, std.tasks.NoError> = fork { 1u64 }
