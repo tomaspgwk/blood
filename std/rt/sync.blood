@@ -2701,6 +2701,7 @@ priv fn pool_p_handoff(page: u64) {
         std.sync.fence(std.sync.Ordering.SeqCst);
         if pool_retired_count_on(page) != 0 { let _ = pool_reap_retired(page) }
         if pool_replace_due(page) && pool_any_work_on(page) { let _ = pool_ensure_first_worker_on(page) }
+        io_stand_in(page)
     }
     pool_retire_stranded_if_flagged(page);
     if pool_any_work_on(page) {
@@ -10457,7 +10458,7 @@ priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, i
     let work: bool = !left_to_peer && pool_runnable_on(page, me, d, live, cell, deep) && (live != 0 || pool_p_free(page) != 0);
     // The last carrier slot filled after this waiter chose a deep park: it may help anyone now.
     let widened: bool = deep && !pool_wait_local(page, d, live, cell);
-    let did_park: bool = !over && !work && !widened;
+    let did_park: bool = !over && !work && !widened && (io != 0 || live != 0 || me == 0 || !io_missed(page));
     if did_park {
         let rns: u64 = if live != 0 { pool_wait_slice_ns_on(page) } else { 0 };
         let wait_ns: u64 = if idle_ns != 0 && (rns == 0 || idle_ns < rns) { idle_ns } else { rns };

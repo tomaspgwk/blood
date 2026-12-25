@@ -280,7 +280,7 @@ priv fn io_of(page: u64) -> u64 {
 priv fn io_wait_on(page: u64, what: u64, count: u32, end_ns: u64) -> bool {
     let fd: u64 = what & 0xFFFF_FFFF;
     let lot: u64 = stack_lot(page);
-    let io: u64 = if lot == 0 || fd >= IO_MAX_FDS { 0 } else { io_open(lot) };
+    let io: u64 = if lot == 0 || fd >= IO_MAX_FDS { 0 } else { io_open(page, lot) };
     if io == 0 { return false }
     let e: u64 = io + IO_ENTRIES + fd * IO_ENTRY_BYTES;
     let at: u64 = e + (what >> 32);
@@ -334,14 +334,14 @@ priv fn io_errno() -> i32 {
 
 @inline
 @overflow(wrap)
-priv fn io_open(lot: u64) -> u64 {
+priv fn io_open(page: u64, lot: u64) -> u64 {
     let have: u64 = std.rt.atomic_load_at<u64>(lot + LOT_IO, std.sync.Ordering.Acquire);
-    if have == 0 { io_open_new(lot) } else if have == IO_REFUSED { 0 } else { have }
+    if have == 0 { io_open_new(page, lot) } else if have == IO_REFUSED { 0 } else { have }
 }
 
 @cold
 @overflow(wrap)
-priv fn io_open_new(lot: u64) -> u64 {
+priv fn io_open_new(page: u64, lot: u64) -> u64 {
     if std.os.target_os() != 0u8 { return 0 }
     let bytes: u64 = IO_ENTRIES + IO_MAX_FDS * IO_ENTRY_BYTES;
     let got: u64 = stack_map(bytes);
@@ -365,7 +365,14 @@ priv fn io_open_new(lot: u64) -> u64 {
     };
     let mine: u64 = if ok { got } else { IO_REFUSED };
     let (old, won): (u64, bool) = std.rt.atomic_cas_at<u64>(lot + LOT_IO, 0, mine, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire);
-    if ok && won { return got }
+    if ok && won {
+        // From here on either a worker sleeps in `epoll_wait` or the rescue thread looks. Those that sleep already do
+        // so on their own words ([[io_missed]]), that thread too, and the job may be one of slot 0, which never listens.
+        io_have_watched(page, got);
+        pool_rescue_wake(page);
+        let _ = pool_wake_parked_worker_on(page, 0);
+        return got
+    }
     if got != 0 { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(got, bytes) }; }
     if ep >= 0 { let _ = provide { IoSys } { IoSys.close(ep) }; }
     if event >= 0 { let _ = provide { IoSys } { IoSys.close(event) }; }
@@ -486,6 +493,15 @@ priv fn io_lie_down(page: u64, me: u64) -> u64 {
     io
 }
 
+/// Whether the reactor was opened after a worker that is about to sleep on its own word asked for it, and nobody
+/// listens there yet.
+@inline
+@overflow(wrap)
+priv fn io_missed(page: u64) -> bool {
+    let io: u64 = io_of(page);
+    io != 0 && pool_ld_seqcst(io + IO_ASLEEP) == 0 && pool_p_free(page) != 0
+}
+
 @overflow(wrap)
 priv fn io_get_up(page: u64, io: u64, me: u64) {
     let had: u64 = std.rt.atomic_fetch_sub_at<u64>(io + IO_ASLEEP, 1, std.sync.Ordering.SeqCst);
@@ -494,6 +510,13 @@ priv fn io_get_up(page: u64, io: u64, me: u64) {
     // Nobody listens now. A worker that sleeps on its own word could, and the rescue thread does now and then.
     if pool_p_free(page) > 1 { let _ = pool_wake_parked_worker_on(page, me); }
     io_have_watched(page, io)
+}
+
+/// Looks in place of the rescue thread, where there is none and no worker listens.
+@overflow(wrap)
+priv fn io_stand_in(page: u64) {
+    let io: u64 = io_of(page);
+    if io != 0 && pool_ld_seqcst(io + IO_ASLEEP) == 0 { let _ = io_look(page, io, POOL_MAX_SLOTS); }
 }
 
 /// Has the rescue thread look while no worker does, if that lasts. [[io_unwatch]] takes it back.

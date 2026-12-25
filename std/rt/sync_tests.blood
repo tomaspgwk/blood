@@ -13101,6 +13101,11 @@ priv fn idle_poll_quiet_observer(
         std.sync.Shared.with(r_ref, { a => a.store(ready_code, .Release) })
         return
     }
+    // The first wait of the program for a descriptor wakes the rescue thread once.
+    for _i in 0..3000 {
+        if std.sync.Shared.with(w_ref, { a => a.load(.Acquire) }) >= tasks { break }
+        pr2937_sleep_ms(1)
+    }
     if !idle_poll_await_clotmon_state(page, CLOTMON_STATE_BACKOFF, 3000) {
         std.sync.Shared.with(r_ref, { a => a.store(42, .Release) })
         return

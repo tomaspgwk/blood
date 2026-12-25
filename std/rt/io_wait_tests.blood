@@ -354,6 +354,36 @@ test "jobs that wait for the output of a child need no thread of their own" {
     }
 }
 
+/// Reads what a child process writes a little later, in a job that the main thread may run itself.
+priv fn first_wait_child() {
+    let n: u64 = provide { std.sys.SystemProcess, std.tasks.PoolTasks } {
+        try { with_timeout(std.time.seconds(10)) { reads_late_byte() } } catch { std.tasks.Timeout {} => 0 }
+    }
+    r5_child_exit(if n == 1 { 0 } else { 1 })
+}
+
+priv fn reads_late_byte() -> u64 needs { std.sys.Process } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for word in ["/bin/sh", "-c", "sleep 0.05; printf x"] {
+        let one = std.bytes.Bytes.new()
+        one.push_str(word)
+        argv.push(move one)
+    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), options)? } catch { std.sys.IoError { .. } => return 0 }
+    defer std.sys.ReadPipeChild.abort(move child)
+    let buf = std.bytes.Bytes.new()
+    try { child.read_some(mut buf)? } catch { std.sys.IoError { .. } => 0 }
+}
+
+test "the first wait of a program for a descriptor ends although no worker listened before" {
+    if std.os.target_os() != 0 || std.perf.steps() != 0 { return }
+    for _ in 0..5u64 {
+        let status = provide { std.r#test.TrapChild } { std.r#test.run_child({ => first_wait_child() })? }
+        assert (status & 127) == 0 && ((status >> 8) & 255) == 0
+    }
+}
+
 test "a wait on a queue lasts as long as asked beside jobs that compute" {
     if std.os.target_os() == 3 { return }
     provide { std.sys.Poll.Live, std.tasks.PoolTasks } {
