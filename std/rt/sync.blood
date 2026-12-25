@@ -5674,6 +5674,7 @@ priv fn pool_start_with_cgroup() -> u64 needs { CgroupRead } {
     if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) == POOL_IDLE {
         let (cpus, quota_cpus, budget, cap) = pool_probe_host_limits()
         let none: (u64, u64, u64) = (0, 0, 0)
+        io_make_room();
         let started = pool_start_commit_with(page, cpus, quota_cpus, budget, cap, pool_tid(), none, 0)
         if started != 0 { return started }
     }
@@ -5696,6 +5697,7 @@ priv fn pool_start_at_fork() -> u64 {
     let cpus = cpu_count()
     let budget = total_os_threads_max_for_pids(cpus, 0)
     let none: (u64, u64, u64) = (0, 0, 0)
+    io_make_room();
     let started = pool_start_commit_with(page, cpus, QUOTA_UNREAD, budget, pool_cap_for_budget(budget), pool_tid(), none, 0)
     if started == 0 { return pool_start() }
     if started > 1 { stack_lot_ahead(page) }

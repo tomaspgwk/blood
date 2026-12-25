@@ -384,6 +384,29 @@ test "the first wait of a program for a descriptor ends although no worker liste
     }
 }
 
+/// For how many descriptors the host has room in this process without a longer table.
+priv fn descriptor_room() -> u64 {
+    let text = try { provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.Fs.read_text("/proc/self/status")? } } catch {
+        std.sys.IoError { .. } => return 0,
+        std.Malformed { .. } => return 0,
+    }
+    for line in text.split("\n") {
+        if line.starts_with("FDSize:") { return line[7..line.len].trim().parse_u64() ?? 0 }
+    }
+    0
+}
+
+test "a process with one thread gets room for descriptors" {
+    if std.os.target_os() != 0 || std.perf.steps() != 0 { return }
+    let status = provide { std.r#test.TrapChild } {
+        std.r#test.run_child({ =>
+            io_make_room()
+            r5_child_exit(if descriptor_room() >= 1024 { 0 } else { 1 })
+        })?
+    }
+    assert (status & 127) == 0 && ((status >> 8) & 255) == 0
+}
+
 test "a wait on a queue lasts as long as asked beside jobs that compute" {
     if std.os.target_os() == 3 { return }
     provide { std.sys.Poll.Live, std.tasks.PoolTasks } {

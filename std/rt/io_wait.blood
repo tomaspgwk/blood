@@ -24,6 +24,8 @@ priv shareable extern service IoSys {
     fn epoll_pwait2(nr: i64, ...ep: i64, events: u64, max: i64, timeout: u64, sigmask: u64, sigsetsize: u64) -> i64 = "syscall";
     fn write(fd: i32, buf: u64, n: u64) -> i64 = "write";
     fn read(fd: i32, buf: u64, n: u64) -> i64 = "read";
+    fn stat(path: str, mut st: std.sys.CStat) -> i32 = "stat";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
     fn errno() -> Option<std.ffi.Ptr<i32>> = "__errno_location";
 }
 
@@ -104,6 +106,10 @@ priv const IO_NONBLOCK: i32 = 0x800
 priv const IO_MONOTONIC: i32 = 1
 /// `TFD_TIMER_ABSTIME`.
 priv const IO_AT_MOMENT: i32 = 1
+/// `F_DUPFD_CLOEXEC`.
+priv const IO_DUP_FROM: i32 = 1030
+/// Room for this many descriptors is made before the pool has a thread ([[io_make_room]]).
+priv const IO_ROOM: i32 = 1024
 /// The event's descriptor number for [[IO_EVENT]].
 priv const IO_KICK_FD: u32 = 0xFFFF_FFFF
 /// How many events one worker takes at a time. The rest is for others, who may be sooner.
@@ -491,6 +497,21 @@ priv fn io_lie_down(page: u64, me: u64) -> u64 {
     }
     pool_st(lot_slot(stack_lot(page), me) + LS_ASLEEP, 1);
     io
+}
+
+/// Has the host make its table of descriptors longer while this process has one thread. In one with several that
+/// takes it up to hundreds of milliseconds under load, and stops each thread that opens a descriptor meanwhile.
+@cold
+@overflow(wrap)
+priv fn io_make_room() {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0 { return () }
+    let st: std.sys.CStat = std.sys.zero_stat();
+    provide { IoSys } {
+        // A directory has a link for each directory in it, here one per thread, and two of its own.
+        if IoSys.stat("/proc/self/task", mut st) != 0 || std.sys.stat_nlink(st) != 3 { return () }
+        let last: i32 = IoSys.fcntl(0, IO_DUP_FROM, IO_ROOM - 1);
+        if last >= 0 { let _ = IoSys.close(last); }
+    }
 }
 
 /// Whether the reactor was opened after a worker that is about to sleep on its own word asked for it, and nobody
