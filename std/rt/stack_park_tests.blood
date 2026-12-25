@@ -165,12 +165,13 @@ test "a sleep of a job that the joining thread took ends while every other threa
     }
 }
 
-/// Sends a word back and forth until `stop`. How often it came back.
-priv fn chatter(there: std.sync.Channel<u64>, back: std.sync.Channel<u64>, stop: std.sync.Atomic<u32>) -> u64 {
+/// Sends a word back and forth until `stop`, and tells `begun` when it first came back. How often it did.
+priv fn chatter(there: std.sync.Channel<u64>, back: std.sync.Channel<u64>, begun: std.sync.Atomic<u64>, stop: std.sync.Atomic<u32>) -> u64 {
     let n: u64 = 0
     while stop.load(.Acquire) == 0 {
         if !there.send(n).is_ok() { break }
         let _ = back.recv() ?? break
+        if n == 0 { let _ = begun.fetch_add(1, .AcqRel) }
         n = n + 1
     }
     std.sync.Channel.close(there)
@@ -182,12 +183,12 @@ priv fn echo(there: std.sync.Channel<u64>, back: std.sync.Channel<u64>) {
         let _ = back.send(v)
     }
 }
-priv fn chat_pair(stop: std.sync.Atomic<u32>) -> u64 needs { std.tasks.Tasks } {
+priv fn chat_pair(begun: std.sync.Atomic<u64>, stop: std.sync.Atomic<u32>) -> u64 needs { std.tasks.Tasks } {
     let there = std.sync.Channel.new<u64>(1)
     let back = std.sync.Channel.new<u64>(1)
     let n: u64 = scope {
         let e: std.tasks.Task<(), std.tasks.NoError> = fork { echo(there, back) }
-        let n = chatter(there, back, stop)
+        let n = chatter(there, back, begun, stop)
         e.join_ok()
         n
     }
@@ -200,11 +201,12 @@ priv fn chat_pair(stop: std.sync.Atomic<u32>) -> u64 needs { std.tasks.Tasks } {
 test "pairs that only talk to each other all get turns, and so do a sleeper and a job that computes" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         let stop = std.sync.Atomic.new<u32>(0)
+        let begun = std.sync.Atomic.new<u64>(0)
         let pairs = 3 * std.tasks.Tasks.width() + 1
         let (counts, slept, sum): (Vec<u64>, u64, u64) = scope {
             let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(pairs)
             for _ in 0..pairs {
-                let t: std.tasks.Task<u64, std.tasks.NoError> = fork { chat_pair(stop) }
+                let t: std.tasks.Task<u64, std.tasks.NoError> = fork { chat_pair(begun, stop) }
                 all.push_linear(move t)
             }
             let sleeper: std.tasks.Task<u64, std.tasks.NoError> = fork {
@@ -219,7 +221,8 @@ test "pairs that only talk to each other all get turns, and so do a sleeper and 
             }
             let sum = computer.join_ok()
             let slept = sleeper.join_ok()
-            doze(100_000)
+            let last = std.rt.monotonic_ns() + 20_000_000_000
+            while begun.load(.Acquire) < pairs && std.rt.monotonic_ns() < last { doze(1000) }
             stop.store(1, .SeqCst)
             let counts: Vec<u64> = Vec.with_capacity(pairs)
             for t in move all { counts.push(t.join_ok()) }

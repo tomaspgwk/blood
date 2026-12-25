@@ -664,7 +664,7 @@ test "a thread gets long turns while its job computes and its usual ones after" 
     assert lent_own_turn() == .Some(usual)
     pool_hog_scan(page, 2 * q, mut lanes, false)
     // Linux tells and takes a turn since 6.12.
-    if usual != 0 { assert lent_own_turn() == .Some(POOL_HOG_TURN_NS) }
+    assert usual == 0 || lent_own_turn() == .Some(POOL_HOG_TURN_NS)
     pool_stat_completed_inc(page, 0)
     pool_hog_scan(page, 3 * q, mut lanes, false)
     assert lent_own_turn() == .Some(usual) && pool_ld(st + ST_HOG_TID) == 0

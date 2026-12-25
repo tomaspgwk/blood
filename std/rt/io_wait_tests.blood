@@ -20,7 +20,7 @@ priv fn drain(raw: i32) -> u64 needs { std.sys.Net } {
     let sum: u64 = 0
     loop {
         buf.clear()
-        let n = try { std.sys.Net.recv_upto(fd, mut buf, 4096)? } catch { _ => return std.u64.MAX }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 4096)? } catch { std.sys.IoError { .. } => return std.u64.MAX }
         if n == 0 { break sum }
         sum = sum + n
     }
@@ -32,14 +32,21 @@ priv fn feed(raw: i32, bytes: [u8], times: u64, pause_us: u64) -> bool needs { s
     defer std.sys.Net.close_quiet(move fd)
     for _ in 0..times {
         if pause_us != 0 { io_nap(pause_us) }
-        if !(try { std.sys.Net.send(fd, bytes)?; true } catch { _ => false }) { return false }
+        if !(try { std.sys.Net.send(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }) { return false }
     }
     true
 }
 
+/// Whether the running program lets a job leave its thread at all: no build with a memory check or lockdep does.
+priv fn jobs_leave() -> bool {
+    let page = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0)
+    page != 0 && stack_lot_wanted(page) != 0
+}
+
 test "jobs that wait for sockets need no thread of their own" {
-    let jobs: u64 = 400
     provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let threads = std.tasks.Tasks.carrier_limit()
+        let jobs = std.num.min(if jobs_leave() { threads + 20 } else { threads / 2 }, 400)
         let pairs: Vec<(i32, i32)> = Vec.with_capacity(jobs)
         for _ in 0..jobs { pairs.push(tcp_pair()?) }
         let waiting = std.sync.Atomic.new<u64>(0)
@@ -85,12 +92,12 @@ test "each of many jobs that accept on one listener gets a connection" {
             let got: u64 = scope {
                 let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(jobs)
                 for _ in 0..jobs {
-                    let t: std.tasks.Task<u64, std.tasks.NoError> = fork { drain(try { std.os.into_raw(std.sys.Net.accept(l)?) } catch { _ => -1 }) }
+                    let t: std.tasks.Task<u64, std.tasks.NoError> = fork { drain(try { std.os.into_raw(std.sys.Net.accept(l)?) } catch { std.sys.IoError { .. } => -1 }) }
                     all.push_linear(move t)
                 }
                 if round % 2 == 0 { io_nap(2000) }
                 let sent = std.tasks.par_map([0u64; 64], |_: u64| -> bool {
-                    let raw = try { std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?) } catch { _ => return false }
+                    let raw = try { std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?) } catch { std.sys.IoError { .. } => return false }
                     feed(raw, b"abc", 1, 0)
                 })
                 for ok in sent { assert ok }
@@ -107,7 +114,7 @@ test "a reader sees the end that comes right after the last bytes" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
         let bad = std.tasks.par_map([0u64; 32], |_: u64| -> u64 {
             for k in 0..60u64 {
-                let (a, b) = try { tcp_pair()? } catch { _ => return 1 }
+                let (a, b) = try { tcp_pair()? } catch { std.sys.IoError { .. } => return 1 }
                 let n: u64 = scope {
                     let r: std.tasks.Task<u64, std.tasks.NoError> = fork { drain(b) }
                     let w: std.tasks.Task<bool, std.tasks.NoError> = fork { feed(a, b"ab", 1 + k % 5, if k % 3 == 0 { 40 } else { 0 }) }
@@ -135,9 +142,9 @@ test "both directions of one socket wait on their own" {
                 let buf = std.bytes.Bytes.with_capacity(65_536)
                 loop {
                     buf.clear()
-                    let n = try { std.sys.Net.recv_upto(fd, mut buf, 65_536)? } catch { _ => break false }
+                    let n = try { std.sys.Net.recv_upto(fd, mut buf, 65_536)? } catch { std.sys.IoError { .. } => break false }
                     if n == 0 { break true }
-                    if !(try { std.sys.Net.send(fd, buf.view_of())?; true } catch { _ => false }) { break false }
+                    if !(try { std.sys.Net.send(fd, buf.view_of())?; true } catch { std.sys.IoError { .. } => false }) { break false }
                 }
             }
             let near = std.os.from_raw(a)
@@ -147,7 +154,7 @@ test "both directions of one socket wait on their own" {
                 let sum: u64 = 0
                 while sum < bytes {
                     buf.clear()
-                    let n = try { std.sys.Net.recv_upto(near, mut buf, 65_536)? } catch { _ => 0 }
+                    let n = try { std.sys.Net.recv_upto(near, mut buf, 65_536)? } catch { std.sys.IoError { .. } => 0 }
                     if n == 0 { break }
                     sum = sum + n
                 }
@@ -155,7 +162,7 @@ test "both directions of one socket wait on their own" {
             }
             let sent: std.tasks.Task<bool, std.tasks.NoError> = fork {
                 let ok = true
-                for _ in 0..bytes / 100_000 { if !(try { std.sys.Net.send(near, block.view_of())?; true } catch { _ => false }) { ok = false } }
+                for _ in 0..bytes / 100_000 { if !(try { std.sys.Net.send(near, block.view_of())?; true } catch { std.sys.IoError { .. } => false }) { ok = false } }
                 ok
             }
             assert sent.join_ok()
@@ -218,7 +225,7 @@ test "a queue of descriptors is waited for like one, until its timeout or an eve
                         let n: u64 = 0
                         while n == 0 { n = std.sys.Poll.wait(mut p, mut events, .None)? }
                         early == 0 && took >= 1_000_000 && n == 1 && events[0].token.raw == i && events[0].readable
-                    } catch { _ => false }
+                    } catch { std.sys.IoError { .. } => false }
                 }
                 all.push_linear(move t)
             }
@@ -245,10 +252,10 @@ test "jobs that wait for the output of a child need no thread of their own" {
                 argv.push(move one)
             }
             let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true }
-            let child = try { std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), options)? } catch { _ => return .None }
+            let child = try { std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), options)? } catch { std.sys.IoError { .. } => return .None }
             defer std.sys.ReadPipeChild.abort(move child)
             let buf = std.bytes.Bytes.new()
-            let n = try { if i % 2 == 0 { child.read_some(mut buf)? } else { child.read_within(mut buf, 30_000_000_000)? } } catch { _ => 0 }
+            let n = try { if i % 2 == 0 { child.read_some(mut buf)? } else { child.read_within(mut buf, 30_000_000_000)? } } catch { std.sys.IoError { .. } => 0 }
             if n == 1 && buf.byte(0) == 'x' { .Some(tls_get(TLS_STACK) != 0 && stack_moved()) } else { .None }
         })
         let left: u64 = 0
@@ -278,12 +285,12 @@ test "a wait on a queue lasts as long as asked beside jobs that compute" {
                     let short: u64 = 0
                     for _ in 0..6u64 {
                         let start = monotonic_ns()
-                        let n = try { std.sys.Poll.wait(mut p, mut out, .Some(30_000_000))? } catch { _ => 1 }
+                        let n = try { std.sys.Poll.wait(mut p, mut out, .Some(30_000_000))? } catch { std.sys.IoError { .. } => 1 }
                         if n != 0 || p.was_interrupted() || monotonic_ns() - start < 30_000_000 { short = short + 1 }
                     }
                     std.sys.Poll.close(mut p)?
                     short
-                } catch { _ => std.u64.MAX }
+                } catch { std.sys.IoError { .. } => std.u64.MAX }
             }
             let short = t.join_ok()
             stop.store(true, .Relaxed)
