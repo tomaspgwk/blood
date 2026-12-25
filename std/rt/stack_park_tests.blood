@@ -532,4 +532,39 @@ test "a sleeper wakes on time while the thread it left is blocked, however many 
     }
 }
 
+test "a fork into a full queue waits for room instead of running on its producer" {
+    provide { std.tasks.PoolTasks } {
+        // The pool and its lot exist after the first fork.
+        scope { let t: std.tasks.Task<(), std.tasks.NoError> = fork { () }; t.join_ok() }
+        if stack_lot(pool_at(0)) == 0 { return }
+        let here = rt_tls_addr<RtTls>()
+        let forking = std.sync.Atomic.new<bool>(true)
+        let queued = std.sync.Atomic.new<u64>(0)
+        let own = std.sync.Atomic.new<u64>(0)
+        scope {
+            let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(2 * INJ_SLOTS)
+            // These hold the places of the pool until the queue is almost full, and 10 ms more.
+            for _ in 0..3 * std.tasks.Tasks.width() {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let start = std.rt.monotonic_ns()
+                    while queued.load(.Acquire) < INJ_SLOTS - 1024 && std.rt.monotonic_ns() - start < 5_000_000_000 {}
+                    let end = std.rt.monotonic_ns() + 10_000_000
+                    while std.rt.monotonic_ns() < end {}
+                }
+                jobs.push_linear(move t)
+            }
+            for _ in 0..INJ_SLOTS + (INJ_SLOTS >> 1) {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    if forking.load(.Acquire) && rt_tls_addr<RtTls>() == here { let _ = own.fetch_add(1, .Relaxed) }
+                }
+                jobs.push_linear(move t)
+                queued.store(jobs.len(), .Release)
+            }
+            forking.store(false, .Release)
+            for t in move jobs { t.join_ok() }
+        }
+        assert own.load(.Relaxed) == 0
+    }
+}
+
 namespace std;

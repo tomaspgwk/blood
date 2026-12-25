@@ -686,7 +686,7 @@ pub const SPIN_SCANS: u64 = 24u64;
 priv const STACK_SPIN_SCANS: u64 = 6;
 
 /// Jobs the global FIFO spill queue (the injector) admits: a full deque or an off-pool fork lands
-/// there, and past it the producer runs its fork itself ([[pool_inject_on]]).
+/// there, and past it the producer waits for room, or runs its fork itself ([[pool_queue_room]]).
 pub const QUEUE_SOFT_CAP: u64 = 65536
 /// Past this position an empty injector starts over, so a short queue stays in the same few pages.
 priv const INJ_REWIND: u64 = 4096
@@ -7604,15 +7604,13 @@ priv fn pool_fork_with(live: u64, code: u64, env: u64, pay: u64, hooks: ForkHook
 /// spills to the FIFO injector ([[pool_inject_on]]), so a fork never runs on its producer while a
 /// carrier can exist, even with one runnable token. False when no carrier can ever start (no
 /// threads on this host, or the first one refused), when memory runs out, or when the deque and
-/// the injector are both full: `live` is left untouched and the caller runs the job itself. Cold
-/// pool start / first-worker setup and spilled-payload allocation run under [[rt_try_run]]
-/// firewalls (matching [[blocking_fork]]): a trap before publication frees any unpublished spill,
+/// the injector are both full and [[pool_queue_room]] finds no use in waiting: `live` is left
+/// untouched and the caller runs the job itself. Cold pool start / first-worker setup and
+/// spilled-payload allocation run under [[rt_try_run]] firewalls (matching [[blocking_fork]]): a trap before publication frees any unpublished spill,
 /// releases self-held pool locks, takes the job off `live` once, and re-raises without leaving
 /// `STAMP_WRITING` dirty. Once published, the job belongs to a worker or unwind drain. A full spill
-/// queue is bounded by [[QUEUE_SOFT_CAP]] and never parks its producer: a root supervisor and a
-/// nested job at any exec depth both run the fork inline instead, so neither can deadlock behind
-/// its own queue. A pool thread takes a runnable token here if it holds none (slot 0 between joins,
-/// a thread back from a raw [[pool_block_hint]] park: [[pool_p_retake]]).
+/// queue is bounded by [[QUEUE_SOFT_CAP]]. A pool thread takes a runnable token here if it holds none
+/// (slot 0 between joins, a thread back from a raw [[pool_block_hint]] park: [[pool_p_retake]]).
 /// Always fences `SeqCst` and wakes a parked worker (or spawns one on demand), so even a 1-child
 /// fork whose parent blocks on a channel or mutex before joining cannot deadlock.
 @overflow(trap)
@@ -11549,6 +11547,31 @@ priv fn pool_inj_compact_locked(page: u64, ring: u64) -> u64 {
     dst
 }
 
+/// How long the full injector may stand still, with every thread in use, before a fork runs on its producer.
+priv const QUEUE_STILL_NS: u64 = 100_000_000
+
+/// Waits until the injector, seen full with its head at `head`, has room, so that a producer never runs a job that
+/// waits for that producer. `false` if waiting does not help: jobs keep their threads here, or all are blocked.
+@cold
+@overflow(wrap)
+priv fn pool_queue_room(page: u64, head: u64) -> bool {
+    if page != rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0) || stack_lot(page) == 0 { return false }
+    let since: u64 = std.rt.monotonic_ns();
+    loop (nap: u64 = 50_000) {
+        if !stack_sleep(nap) {
+            let tok = enter_blocking(.Syscall);
+            park_u32_timeout_raw(page + INJ_HEAD_OFF, (head & 0xFFFF_FFFF).to_u32(), nap);
+            exit_blocking(tok)
+        }
+        // A job taken out of the middle leaves a tombstone, and the next look closes the gap.
+        if pool_ld(page + INJ_HEAD_OFF) != head || pool_ld(page + INJ_TOMBSTONES_OFF) != 0
+            || sub_sat_u64(pool_ld(page + INJ_TAIL_OFF), head) < INJ_SLOTS { return true }
+        if sub_sat_u64(std.rt.monotonic_ns(), since) >= QUEUE_STILL_NS
+            && pool_ld(page + POOL_SPAWNED_OFF) >= pool_carrier_limit_on(page) { return false }
+        continue(std.num.min(nap * 2, 1_000_000))
+    }
+}
+
 /// Pushes a job into the lazily allocated injector ring on `page` and wakes or spawns a pool
 /// worker on demand. Compacts tombstones in place before rejecting at [[QUEUE_SOFT_CAP]] live
 /// jobs; returns `false` (leaving `live` untouched) only when [[QUEUE_SOFT_CAP]] live jobs actually
@@ -11622,10 +11645,17 @@ priv fn pool_inject_with(
     }
     let h: u64 = pool_ld(page + INJ_HEAD_OFF);
     let t: u64 = pool_ld(page + INJ_TAIL_OFF);
-    if t - h >= INJ_SLOTS {
+    while t - h >= INJ_SLOTS {
         t = pool_inj_compact_locked(page, ring);
         if t - h >= INJ_SLOTS {
             std.rt.mutex_unlock_at(lock_a, owner_a);
+            if live != 0 && pool_queue_room(page, h) {
+                std.rt.mutex_lock_no_hint_at(lock_a, owner_a);
+                ring = pool_ld(page + INJ_RING_OFF);
+                h = pool_ld(page + INJ_HEAD_OFF);
+                t = pool_ld(page + INJ_TAIL_OFF);
+                continue
+            }
             if dup_ring != 0 {
                 let from_hook: bool = ring_hook.0 != 0;
                 let _ = rt_try_run(rt_job_parts_fn(|| -> () {

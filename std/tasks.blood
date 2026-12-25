@@ -2015,7 +2015,8 @@ pub layer std.tasks.Tasks.Deterministic: Tasks {
 /// under it, and may go on on another one.
 /// A fork never runs on its producer, even at `width() == 1`: a full deque spills to a FIFO queue.
 /// It runs inline only when no carrier thread can start, memory runs out, or
-/// [[std.rt.QUEUE_SOFT_CAP]] jobs already wait in that queue.
+/// [[std.rt.QUEUE_SOFT_CAP]] jobs already wait in that queue. On x86-64 Linux the producer waits for
+/// room in the queue instead, unless every carrier thread is blocked.
 /// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. On single-threaded `wasm32`
 /// targets (`wasm32-unknown-unknown` and `wasm32-wasip1`) it runs inline with `width() == 1` and
 /// no OS threads. A program asks for it by name:
@@ -2200,7 +2201,7 @@ priv fn native_join_raw(move task: Task<(), NoError>, wait: NativeWait) {
 /// A pool fork's id is its scope's live address: joining a raw task waits for the scope to drain,
 /// a boxed one for its box. Past `max_concurrency` the owner waits until a slot frees
 /// ([[native_take_slot]]). A job the pool cannot take (no carrier thread can start, memory ran out, or
-/// the spill queue is full) runs at once on this thread.
+/// the spill queue stays full) runs at once on this thread.
 priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     let (code, env, pay) = job_parts(job)
     pool_fork_packet(frame, code, env, pay)
