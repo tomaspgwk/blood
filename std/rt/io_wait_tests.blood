@@ -178,11 +178,24 @@ test "both directions of one socket wait on their own" {
     }
 }
 
+/// Sends `bytes` in `times` pieces, with a pause before each, then the same again once `go` is set, and closes.
+priv fn feed_twice(raw: i32, bytes: [u8], times: u64, go: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    for k in 0..2 * times {
+        while k == times && !go.load(.Acquire) { io_nap(500) }
+        io_nap(3_000)
+        if !(try { std.sys.Net.send(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }) { return false }
+    }
+    true
+}
+
 test "a socket made non-blocking after a wait fails instead of waiting, and waits again once it blocks" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
         let (a, b) = tcp_pair()?
+        let tried = std.sync.Atomic.new(false)
         let answers: (bool, bool, bool) = scope {
-            let w: std.tasks.Task<bool, std.tasks.NoError> = fork { feed(a, b"ab", 6, 3_000) }
+            let w: std.tasks.Task<bool, std.tasks.NoError> = fork { feed_twice(a, b"ab", 3, tried) }
             let r: std.tasks.Task<(bool, bool, bool), std.tasks.NoError> = fork {
                 let fd = std.os.from_raw(b)
                 defer std.sys.Net.close_quiet(move fd)
@@ -191,6 +204,7 @@ test "a socket made non-blocking after a wait fails instead of waiting, and wait
                 for _ in 0..3u64 { if (try std.sys.Net.recv_upto(fd, mut buf, 2)) != .Ok(2) { waited = false } }
                 let _ = try std.sys.Net.set_nonblocking(fd, true)
                 let failed = try { let _ = std.sys.Net.recv_upto(fd, mut buf, 2)?; false } catch { e => e.kind == .WouldBlock }
+                tried.store(true, .Release)
                 let _ = try std.sys.Net.set_nonblocking(fd, false)
                 let again = (try std.sys.Net.recv_upto(fd, mut buf, 2)) == .Ok(2)
                 (waited, failed, again)
