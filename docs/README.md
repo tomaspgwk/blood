@@ -8,6 +8,7 @@ For people working on Blood itself. To learn or use the language, start with [`b
 | [`style.md`](style.md) | House style, naming, folders, visibility, APIs, build DSLs and lint |
 | [`invariants.md`](invariants.md) | Architecture invariants, canonical owners and the PR review checklist |
 | [`pkg/ui`](../pkg/ui/README.md) and [`pkg/tui`](../pkg/tui/README.md) | Building native windows and terminal UIs |
+| [`universal-tasks.md`](universal-tasks.md) | How tasks run and wait: the rules, what holds a thread, and what runtime code must keep |
 | [`blood-defaults.md`](blood-defaults.md) | Runtime and `std` defaults, what each one trades away and how to override it |
 | [`features/ownership-spec.md`](features/ownership-spec.md) | The sixteen ownership rules, with programs the checker accepts and refuses |
 | [`releasing.md`](releasing.md) | Releasing the compiler and the command-line tools |

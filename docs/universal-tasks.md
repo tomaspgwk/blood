@@ -25,13 +25,14 @@ memory with `scope(max_concurrency = N)`.
 ## Acceptance
 
 Same work, same CPUs, no tuning. Blood must beat the best rival in each class. `bench/scheduler-eval` measures
-all rows except the last two.
+all rows except long jobs and the 10,000 tasks that sleep.
 
 | Class | Rows | Rivals |
 |---|---|---|
 | CPU | `w1`, `w2`, `w8`, long jobs | Rayon, Go, Tokio (`w8`) |
 | Waiting | `w3`, `w4`, `w5`, `w6`, 10,000 tasks that sleep | Tokio, Go |
-| Mixed | `w7` with `N` = every CPU | Tokio, Go |
+| Network | `w17` with 16, 256 and 1,000 connections | Tokio, Go |
+| Mixed | `w7` with `N` = every CPU, `w17 mix` | Tokio, Go |
 
 A row where the pool is narrower than the CPUs it can run on says nothing about rule 3. Confine every program
 to the same CPUs (`taskset`, `run-cgroup.sh`).
@@ -50,10 +51,17 @@ to the same CPUs (`taskset`, `run-cgroup.sh`).
 A rival still wins, or draws, in these cases (measured 2026-12-24 on a 24-CPU Ryzen AI 9 HX 370):
 
 - `w2` on 4 and 8 CPUs: Blood takes 2 to 9 % more time than Rayon. `w1` on 4 and 8 CPUs is a draw.
+- `w17`: Blood takes 20 to 40 % more CPU time for each request than Tokio, and 100 % more with 1,000 connections on
+  one CPU. Both make the same system calls. Blood serves all connections in turn and finds their memory cold. It
+  answers as many requests or more, except with 1,000 connections on 4 CPUs and the clients in another process:
+  there Tokio answers 10 % more, and its slowest 1 % take 1.5 times as long.
 - Six chains of four stages that each compute, thus as many jobs as CPUs: Blood takes 38 % more time than Go with
   500 ns per item and a channel of 1, and 15 % more with 20 us per item and a channel of 64. With four chains Blood
   is faster.
 - `par_map` over 4,000,000 items of 1 ns: a draw with Rayon on an idle host, 15 to 20 % more time on a loaded one.
+- More tasks that compute than CPUs: a task that wakes then waits in the queue behind them. With 12 such tasks on 8 CPUs
+  half of the sleeping tasks wake 11 ms late or more. A pool that keeps a thread for each waiting task wakes them
+  after 0.07 ms, but starts no new task before one of the 12 ends.
 
 ## Limits
 
@@ -62,8 +70,13 @@ These waits hold their thread. They do not hold a CPU or a place in the pool, bu
 
 - a wait for a contended `Mutex`
 - `wait_any` without a deadline
-- a blocking system call, which includes socket and pipe IO
+- a blocking system call, for example on a file, for a host name (`getaddrinfo`), `sendfile` on a blocking socket, or
+  the wait for the end of a child process. The operations of `std.sys.Net`, `std.sys.Unix.accept` and
+  `std.sys.Poll.wait`, and reads of the output of a child, wait for their descriptor without a thread.
+- `accept`, if another process, or a thread that waits in the kernel, takes the connection first
 - each wait below a C frame, for example in a callback that C calls
+- each wait in a program with a memory check (`BLOOD_RT_SCRUB`, `BLOOD_RT_NOCACHE`, ASan), lockdep or an allocation
+  profile. Thus the tests in these modes do not test the waits without a thread.
 
 An item of a `par_*` that waits for a contended `Mutex` also holds the items that its job claimed: about 1 us of
 them. After one blocking call of more than 50 us, a job of the same `par_*` calls another job before its next
@@ -77,6 +90,9 @@ In these cases each job of a `par_*` keeps a fixed run of the items, and items o
 
 At most 16,384 items of one `par_*` wait at a time.
 
+A wait for a descriptor holds its thread in these cases: the number of the descriptor is 1,048,576 or higher, the
+kernel has no `epoll_pwait2` (before 5.11), or the process cannot open three descriptors more.
+
 ## Rules for code in the runtime and the compiler
 
 - A task can continue on a different thread after each wait. Do not keep the address or the value of a
@@ -87,6 +103,11 @@ At most 16,384 items of one `par_*` wait at a time.
   before you run the tests.
 - `std.rt` calls functions that only the compiler of this tree emits (`__blood_stack_switch`). The pinned seed
   compiler (`.github/release/seed.json`) cannot build this tree.
+- The runtime keeps what it knows of a descriptor by its number (`std/rt/io_wait.blood`). Code in `std` that closes a
+  descriptor, gives its number to the program, or changes its mode must call `std.rt.io_touch` first, or after the
+  change of the mode. If it does not, a task that waits for the next descriptor with that number can wait forever.
+- One event of the kernel wakes one task. A task that waited with `std.rt.io_wait` and then got its data must call
+  `std.rt.io_pass`, or a second task that waits for the same descriptor can wait forever.
 - Code that reads or moves the bottom of a deque must close the lane of its thread first (`lane_shut`).
 - The jobs of a `par_*` call their code by address. The compiler does not see that this code runs on other threads.
   The fork in the VM path (`par_map_fibers` and its siblings) makes it check the captures. Do not remove that path.
