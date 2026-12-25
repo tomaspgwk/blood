@@ -458,4 +458,40 @@ test "a job lists its timer while it holds the bucket that the lock of the timer
     }
 }
 
+/// Waits for `flag` as a job below a C frame does: on its thread.
+@overflow(wrap)
+priv fn wait_on_thread(flag: std.sync.WaitFlag, ns: u64) -> bool {
+    tls_set(TLS_C_FRAMES, tls_get(TLS_C_FRAMES) + 1)
+    let set = flag.wait_timeout(ns)
+    tls_set(TLS_C_FRAMES, tls_get(TLS_C_FRAMES) - 1)
+    set
+}
+
+test "a sleeper wakes on time while the thread it left is blocked, however many threads there are" {
+    let pairs: u64 = POOL_SLOTS + 40
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let awake = std.sync.WaitFlag.new()
+        defer awake.close()
+        let left = std.sync.Atomic.new<u64>(pairs)
+        let late = std.sync.Atomic.new<u64>(0)
+        scope {
+            let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(2 * pairs)
+            for i in 0..2 * pairs {
+                // A thread that takes a sleeper takes the job after it next.
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    if i % 2 == 0 {
+                        std.sys.Clock.sleep(std.time.nanos(3_000_000))
+                        if left.fetch_sub(1, .AcqRel) == 1 { awake.notify_all() }
+                    } else if !wait_on_thread(awake, 10_000_000_000) {
+                        let _ = late.fetch_add(1, .Relaxed)
+                    }
+                }
+                jobs.push_linear(move t)
+            }
+            for t in move jobs { t.join_ok() }
+        }
+        assert late.load(.Relaxed) == 0
+    }
+}
+
 namespace std;

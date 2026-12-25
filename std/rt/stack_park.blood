@@ -1316,7 +1316,7 @@ priv fn stack_rescue_timers(page: u64, now: u64) -> u64 {
     std.rt.atomic_store_at<u64>(lot + LOT_RESCUE_AT, 0, std.sync.Ordering.SeqCst);
     std.sync.fence(std.sync.Ordering.SeqCst);
     let next: u64 = std.u64.MAX;
-    for s: u64 in 0..std.num.min(pool_active_slots(page), POOL_SLOTS) {
+    for s: u64 in 0..std.num.min(pool_active_slots(page), POOL_MAX_SLOTS) {
         if s != 0 && pool_ld(page_deque_at(page, s) + DQ_BUSY) == DQ_IDLE { continue }
         let soonest: u64 = pool_ld(lot_slot(lot, s) + LS_SOONEST);
         if soonest == 0 { continue }
