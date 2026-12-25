@@ -12994,9 +12994,14 @@ test "pool_start reads cgroup once, mountinfo at most once, and skips cpu.max wh
 priv fn idle_poll_wait_task(
     move stop: std.sync.Shared<std.sync.Atomic<u64>>,
     move waits: std.sync.Shared<std.sync.Atomic<u64>>,
+    on_thread: bool,
 ) needs { std.sys.Poll } {
     defer std.sync.Shared.release_atomic(move stop)
     defer std.sync.Shared.release_atomic(move waits)
+    // Below a C frame a job waits on its thread.
+    let c_frames = tls_get(TLS_C_FRAMES)
+    if on_thread { tls_set(TLS_C_FRAMES, c_frames + 1) }
+    defer tls_set(TLS_C_FRAMES, c_frames)
     let .Ok(p) = try std.sys.Poll.open() else { return }
     let events: Vec<std.sys.PollEvent> = []
     while std.sync.Shared.with(stop, { a => a.load(.Acquire) }) == 0 {
@@ -13085,6 +13090,7 @@ priv fn idle_poll_quiet_observer(
     move s_ref: std.sync.Shared<std.sync.Atomic<u64>>,
     move w_ref: std.sync.Shared<std.sync.Atomic<u64>>,
     move r_ref: std.sync.Shared<std.sync.Atomic<u64>>,
+    tasks: u64,
 ) {
     defer std.sync.Shared.release_atomic(move s_ref)
     defer std.sync.Shared.release_atomic(move w_ref)
@@ -13107,7 +13113,7 @@ priv fn idle_poll_quiet_observer(
         pr2937_sleep_ms(10)
         let elapsed = sub_sat_u64(std.rt.monotonic_ns(), t0)
         let done_waits = std.sync.Shared.with(w_ref, { a => a.load(.Acquire) })
-        if elapsed >= 600_000_000 && done_waits >= waits_before + 32 {
+        if elapsed >= 600_000_000 && done_waits >= waits_before + 8 * tasks {
             enough_waits = true
             break
         }
@@ -13126,7 +13132,7 @@ priv fn idle_poll_quiet_observer(
     std.sync.Shared.with(r_ref, { a => a.store(code, .Release) })
 }
 
-priv fn idle_poll_quiet_rescue_child() {
+priv fn idle_poll_quiet_rescue_child(count: u64, on_thread: bool) {
     let stop = std.sync.Shared.new_atomic<u64>(0)
     let waits = std.sync.Shared.new_atomic<u64>(0)
     let result = std.sync.Shared.new_atomic<u64>(0)
@@ -13136,16 +13142,16 @@ priv fn idle_poll_quiet_rescue_child() {
                 let s_ref = stop.share()
                 let w_ref = waits.share()
                 let r_ref = result.share()
-                idle_poll_quiet_observer(move s_ref, move w_ref, move r_ref)
+                idle_poll_quiet_observer(move s_ref, move w_ref, move r_ref, count)
             }
             provide { std.sys.Host, std.tasks.PoolTasks } {
                 scope {
                     let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                    for _i in 0..4 {
+                    for _i in 0..count {
                         tasks.push_linear(fork {
                             let s_ref = stop.share()
                             let w_ref = waits.share()
-                            idle_poll_wait_task(move s_ref, move w_ref)
+                            idle_poll_wait_task(move s_ref, move w_ref, on_thread)
                         })
                     }
                     Vec.drain_with(move tasks, { move t => t.join_ok() })
@@ -13382,9 +13388,15 @@ test "idle telemetry gate, backoff, and rescue wake invariants keep timed waits 
         // Live end-to-end: timed Poll.wait tasks hold rescue in BACKOFF with zero peer nudges,
         // and a tickless disarmed worker resuming busy CPU without enqueueing enters BACKOFF and re-arms sampling.
         let st_quiet = provide { std.r#test.TrapChild } {
-            std.r#test.run_child({ => idle_poll_quiet_rescue_child() })?
+            std.r#test.run_child({ => idle_poll_quiet_rescue_child(4, true) })?
         }
         assert (st_quiet & 127) == 0 && ((st_quiet >> 8) & 255) == 0
+
+        // A task that leaves its thread for each wait is as quiet.
+        let st_away = provide { std.r#test.TrapChild } {
+            std.r#test.run_child({ => idle_poll_quiet_rescue_child(1, false) })?
+        }
+        assert (st_away & 127) == 0 && ((st_away >> 8) & 255) == 0
 
         let st_resume = provide { std.r#test.TrapChild } {
             std.r#test.run_child({ => disarmed_resume_busy_child() })?

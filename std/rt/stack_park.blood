@@ -104,8 +104,9 @@ priv const LOT_FRESH: u64 = 32
 priv const LOT_FRESH_END: u64 = 40
 /// How many stacks were ever made; spreads their first frames over the cache sets.
 priv const LOT_MADE: u64 = 48
-/// When the rescue thread looks at the timers next, `0` for not at all.
+/// When the rescue thread looks at the timers next, `0` for not at all, and for which slot.
 priv const LOT_RESCUE_AT: u64 = 128
+priv const LOT_RESCUE_FOR: u64 = 136
 /// How many slots the last [[pool_hog_scan]] found held by a hog.
 priv const LOT_HOGS: u64 = 256
 /// When a worker was last woken for a token beyond the target.
@@ -163,6 +164,8 @@ priv const LINUX_MADV_NOHUGEPAGE: i32 = 15
 priv const LINUX_MADV_GUARD_INSTALL: i32 = 102
 
 priv const STACK_CALL_NS: u64 = 100_000
+/// How much work for one worker is worth waking another.
+priv const STACK_SHARE_NS: u64 = 20_000
 /// A job is quick when its run took less than this per message it sent or received (at least two), and less than
 /// that in all. Its peers gain nothing from other threads: a message costs as much on its way there.
 priv const STACK_QUICK_NS: u64 = 200
@@ -827,6 +830,20 @@ priv fn stack_enqueue_chain(page: u64, first: u64) {
     if since != 0 { rt_store_u64(own, SR_SINCE, since + (std.rt.monotonic_ns() - began)) }
 }
 
+/// Queues the `n` stacks linked from `first`, whose last runs took `work` nanoseconds in all, for the worker of slot
+/// `me`, which has nothing else to do.
+@overflow(wrap)
+priv fn stack_queue_idle(page: u64, me: u64, first: u64, n: u64, work: u64) {
+    if (n != 1 && work >= STACK_SHARE_NS) || pool_p_free(page) == 0 { stack_enqueue_chain(page, first); return () }
+    // Done sooner than another worker would be up.
+    loop (rec: u64 = first) {
+        if rec == 0 { break }
+        let next: u64 = rt_load_u64(rec, SR_CHAIN);
+        if !stack_push_own(page, me, rec) { stack_inject(page, rec) }
+        continue(next)
+    }
+}
+
 /// Wakes a worker for stacks just queued, where one may be needed. With no CPU free it would only push a job that
 /// computes aside, for a message perhaps: once in [[STACK_CALL_NS]] is enough then, and it finds several.
 @overflow(wrap)
@@ -1243,9 +1260,10 @@ priv fn stack_soonest(page: u64, me: u64) -> u64 {
     if lot == 0 { 0 } else { pool_ld(lot_slot(lot, me) + LS_SOONEST) }
 }
 
-/// Queues the stacks of slot `slot` whose deadline is before `now`, up to [[TIMER_BATCH]].
+/// Queues the stacks of slot `slot` whose deadline is before `now`, up to [[TIMER_BATCH]]. `idle`: for its own worker,
+/// which has nothing else to do.
 @overflow(wrap)
-priv fn stack_fire_due(page: u64, slot: u64, now: u64) {
+priv fn stack_fire_due(page: u64, slot: u64, now: u64, idle: bool) {
     let lot: u64 = stack_lot(page);
     let ls: u64 = lot_slot(lot, slot);
     let first: u64 = 0;
@@ -1267,8 +1285,12 @@ priv fn stack_fire_due(page: u64, slot: u64, now: u64) {
     }
     std.rt.mutex_unlock_raw(ls + LS_LOCK);
     if first == 0 { return () }
+    let n: u64 = 0;
+    let work: u64 = 0;
     loop (rec: u64 = first) {
         if rec == 0 { break }
+        n = n + 1;
+        work = work + rt_load_u64(rec, SR_TOOK);
         let addr: u64 = rt_load_u64(rec, SR_ADDR);
         if addr != 0 {
             let b: u64 = lot_bucket(lot, addr);
@@ -1278,20 +1300,29 @@ priv fn stack_fire_due(page: u64, slot: u64, now: u64) {
         }
         continue(rt_load_u64(rec, SR_CHAIN))
     }
-    stack_enqueue_chain(page, first)
+    if idle { stack_queue_idle(page, slot, first, n, work) } else { stack_enqueue_chain(page, first) }
 }
 
-/// Asks the rescue thread to look after slot `me`'s timers while it runs a job that may be long.
+/// Has the rescue thread look after slot `me`'s timers while it runs a job that may be long.
 @inline
 @overflow(wrap)
 priv fn stack_mind_timers(page: u64, me: u64) {
     let soonest: u64 = stack_soonest(page, me);
     if soonest == 0 { return () }
-    let at: u64 = stack_lot(page) + LOT_RESCUE_AT;
+    let lot: u64 = stack_lot(page);
+    let at: u64 = lot + LOT_RESCUE_AT;
     let seen: u64 = pool_ld(at);
     let due: u64 = soonest + TIMER_SLACK_NS;
-    if seen != 0 && due + TIMER_SLACK_NS > seen { return () }
-    if std.rt.atomic_cas_at<u64>(at, seen, due, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 { pool_rescue_wake_from_peer(page) }
+    let soon: bool = seen != 0 && due + TIMER_SLACK_NS > seen;
+    // It costs a wake to have it look before anybody needs it, so the slot it looks for puts that off. Not for every
+    // step: that is a call.
+    if soon && (pool_ld(lot + LOT_RESCUE_FOR) != me || due < seen + TIMER_SLACK_NS) { return () }
+    let io: u64 = io_of(page);
+    if io != 0 {
+        io_mind_timers(page, io, me)
+    } else if !soon && std.rt.atomic_cas_at<u64>(at, seen, due, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 {
+        pool_rescue_wake_from_peer(page)
+    }
 }
 
 /// How long slot `me` may sleep before one of its timers is due, from now on, or `0` for as long as it likes. One
@@ -1302,7 +1333,7 @@ priv fn stack_sleep_ns(page: u64, me: u64) -> u64 {
     if soonest == 0 { return 0 }
     let now: u64 = std.rt.monotonic_ns();
     if soonest > now { return soonest - now }
-    stack_fire_due(page, me, now);
+    stack_fire_due(page, me, now, false);
     1
 }
 
@@ -1313,6 +1344,16 @@ priv fn stack_sleep_ns(page: u64, me: u64) -> u64 {
 priv fn stack_rescue_timers(page: u64, now: u64) -> u64 {
     let lot: u64 = stack_lot(page);
     if lot == 0 || now == 0 { return 0 }
+    let io: u64 = io_of(page);
+    if io != 0 {
+        for s: u64 in 0..std.num.min(pool_active_slots(page), POOL_MAX_SLOTS) {
+            let soonest: u64 = pool_ld(lot_slot(lot, s) + LS_SOONEST);
+            if soonest != 0 && soonest + TIMER_SLACK_NS <= now { stack_fire_due(page, s, now, false) }
+        }
+        io_mind_timers(page, io, 0);
+        let at: u64 = pool_ld(lot + LOT_RESCUE_AT);
+        return if at == 0 { 0 } else { std.num.max(sub_sat_u64(at, now), TIMER_SLACK_NS / 4) }
+    }
     std.rt.atomic_store_at<u64>(lot + LOT_RESCUE_AT, 0, std.sync.Ordering.SeqCst);
     std.sync.fence(std.sync.Ordering.SeqCst);
     let next: u64 = std.u64.MAX;
@@ -1320,7 +1361,7 @@ priv fn stack_rescue_timers(page: u64, now: u64) -> u64 {
         if s != 0 && pool_ld(page_deque_at(page, s) + DQ_BUSY) == DQ_IDLE { continue }
         let soonest: u64 = pool_ld(lot_slot(lot, s) + LS_SOONEST);
         if soonest == 0 { continue }
-        if soonest + TIMER_SLACK_NS <= now { stack_fire_due(page, s, now); soonest = pool_ld(lot_slot(lot, s) + LS_SOONEST) }
+        if soonest + TIMER_SLACK_NS <= now { stack_fire_due(page, s, now, false); soonest = pool_ld(lot_slot(lot, s) + LS_SOONEST) }
         if soonest != 0 { next = std.num.min(next, soonest + TIMER_SLACK_NS) }
     }
     if next == std.u64.MAX { return 0 }

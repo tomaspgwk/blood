@@ -3150,7 +3150,7 @@ pub fn pool_rescue_wake(page: u64) {
     if page == 0 { return () }
     std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, std.sync.Ordering.SeqCst);
     let _ = std.rt.atomic_fetch_add_at<u32>(page + POOL_RESCUE_GEN_OFF, 1, std.sync.Ordering.SeqCst);
-    if std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, std.sync.Ordering.SeqCst) != 0 {
+    if std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, std.sync.Ordering.SeqCst) != 0 && !io_ring(page) {
         std.rt.wake_one_u32_raw(page + POOL_RESCUE_GEN_OFF)
     }
 }
@@ -4446,6 +4446,7 @@ priv fn pool_rescue_loop(page: u64) {
             if !settled { wait_ns = POOL_PREEMPT_QUANTUM_NS }
             settled = !settled
         } else { settled = false }
+        if io_doze(page, gen, wait_ns) { continue }
         if wait_ns == 0 { std.rt.park_u32(gen_a, gen) } else { park_u32_timeout(gen_a, gen, wait_ns) }
     }
 }
@@ -6228,7 +6229,7 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64, again: bool) {
         let soonest: u64 = stack_soonest(page, slot);
         if soonest != 0 {
             let now: u64 = std.rt.monotonic_ns();
-            if soonest <= now { stack_fire_due(page, slot, now) }
+            if soonest <= now { stack_fire_due(page, slot, now, true) }
         }
         if (pool_ld(self_dq + DQ_BLK_GEN) & 1u64) != 0u64 { blk_gen_invalidate(self_dq) }
         if std.os.target_os() != 3 {

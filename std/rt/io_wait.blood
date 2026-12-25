@@ -9,7 +9,8 @@
 /// Workers with nothing to do sleep in `epoll_wait` instead of on their own word ([[io_sleep]]), and the host wakes
 /// the one that went to sleep last. Whoever has work for a sleeper wakes some worker there, not a certain one
 /// ([[io_kick]]). A worker that runs out of jobs looks before it steals ([[io_try]]), and the rescue thread looks when
-/// no worker does ([[io_rescue]]).
+/// no worker does ([[io_rescue]]). That thread sleeps on a timer of the host meanwhile, so that a worker can put off
+/// the moment at which it would be needed instead of waking it ([[io_doze]]).
 namespace std.rt;
 
 @target(os: "linux")
@@ -18,8 +19,11 @@ priv shareable extern service IoSys {
     fn eventfd(initval: u32, flags: i32) -> i32 = "eventfd";
     fn close(fd: i32) -> i32 = "close";
     fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: u64) -> i32 = "epoll_ctl";
+    fn timerfd_create(clock: i32, flags: i32) -> i32 = "timerfd_create";
+    fn timerfd_settime(fd: i32, flags: i32, at: u64, was: u64) -> i32 = "timerfd_settime";
     fn epoll_pwait2(nr: i64, ...ep: i64, events: u64, max: i64, timeout: u64, sigmask: u64, sigsetsize: u64) -> i64 = "syscall";
     fn write(fd: i32, buf: u64, n: u64) -> i64 = "write";
+    fn read(fd: i32, buf: u64, n: u64) -> i64 = "read";
     fn errno() -> Option<std.ffi.Ptr<i32>> = "__errno_location";
 }
 
@@ -31,6 +35,8 @@ priv const IO_EPOLL: u64 = 0
 priv const IO_EVENT: u64 = 8
 /// The number one, for [[io_kick]] to write.
 priv const IO_ONE: u64 = 16
+/// The host's timer the rescue thread sleeps on.
+priv const IO_TIMER: u64 = 24
 /// How many workers sleep in `epoll_wait`, or are about to.
 priv const IO_ASLEEP: u64 = 128
 /// Wakes that no sleeper took yet (a `u32`).
@@ -41,6 +47,14 @@ priv const IO_LOOKS: u64 = 384
 /// itself.
 priv const IO_ASKED: u64 = 512
 priv const IO_WATCHED: u64 = 520
+/// `1` while the rescue thread sleeps on [[IO_TIMER]], until when it means to, and its [[POOL_RESCUE_GEN_OFF]] then.
+priv const IO_DOZES: u64 = 640
+priv const IO_DOZES_TO: u64 = 648
+priv const IO_DOZES_GEN: u64 = 656
+/// When it has to begin to look because no worker listens, `0` for not at all.
+priv const IO_WATCH_AT: u64 = 664
+/// Of those who set the timer.
+priv const IO_TIMER_LOCK: u64 = 672
 priv const IO_ENTRIES: u64 = 4096
 priv const IO_ENTRY_BYTES: u64 = 64
 priv const IO_MAX_FDS: u64 = 1_048_576
@@ -66,10 +80,12 @@ priv const IE_LENT: u32 = 2
 /// The host cannot watch it.
 priv const IE_REFUSED: u32 = 4
 
-/// Slot fields, after those of `turns.blood`: `1` while the slot's worker sleeps in `epoll_wait`, and how many of its
-/// looks in a row found something, plus one, or `0` where it has no jobs of this kind.
+/// Slot fields, after those of `turns.blood`: `1` while the slot's worker sleeps in `epoll_wait`, how many of its
+/// looks in a row found something, plus one, or `0` where it has no jobs of this kind, and `1` while a short sleep
+/// ([[io_rest]]) would only be one more before a long one.
 priv const LS_ASLEEP: u64 = 232
 priv const LS_IO_HOT: u64 = 240
+priv const LS_IO_LONG: u64 = 248
 
 /// `EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP`, and `EPOLLOUT | EPOLLERR | EPOLLHUP`.
 priv const IO_IN: u32 = 0x201B
@@ -85,6 +101,9 @@ priv const EPOLL_ADD: i32 = 1
 priv const EPOLL_MOD: i32 = 3
 priv const IO_CLOEXEC: i32 = 0x8_0000
 priv const IO_NONBLOCK: i32 = 0x800
+priv const IO_MONOTONIC: i32 = 1
+/// `TFD_TIMER_ABSTIME`.
+priv const IO_AT_MOMENT: i32 = 1
 /// The event's descriptor number for [[IO_EVENT]].
 priv const IO_KICK_FD: u32 = 0xFFFF_FFFF
 /// How many events one worker takes at a time. The rest is for others, who may be sooner.
@@ -92,8 +111,6 @@ priv const IO_BATCH: u64 = 16
 /// x86-64 packs an event: what happened, then the two words [[io_list]] gave.
 priv const IO_EVENT_BYTES: u64 = 12
 priv const IO_WATCH_NS: u64 = 2_000_000
-/// How much work for one worker is worth waking another.
-priv const IO_SHARE_NS: u64 = 20_000
 /// How long a worker that just had jobs of this kind sleeps before it tidies up for a longer sleep.
 priv const IO_REST_NS: u64 = 2_000_000
 
@@ -122,6 +139,9 @@ priv fn io_event_addr(e: IoEvent) -> u64 = @intrinsic("atomic_addr");
 /// The time limit of one `epoll_pwait2`, and the events it answers.
 @repr(C) @interior_mut priv struct IoBatch { limit: [u64; 2] = [0; 2], events: [u32; 48] = [0; 48] }
 priv fn io_batch_addr(e: IoBatch) -> u64 = @intrinsic("atomic_addr");
+/// The host's `itimerspec`: the period, and the moment.
+@repr(C) @interior_mut priv struct IoMoment { words: [u64; 4] = [0; 4] }
+priv fn io_moment_addr(e: IoMoment) -> u64 = @intrinsic("atomic_addr");
 
 @inline
 priv fn pool_ld_seqcst(a: u64) -> u64 { std.rt.atomic_load_at<u64>(a, std.sync.Ordering.SeqCst) }
@@ -327,9 +347,11 @@ priv fn io_open_new(lot: u64) -> u64 {
     let got: u64 = stack_map(bytes);
     let ep: i32 = provide { IoSys } { IoSys.epoll_create1(IO_CLOEXEC) };
     let event: i32 = provide { IoSys } { IoSys.eventfd(0, IO_CLOEXEC | IO_NONBLOCK) };
-    let ok: bool = got != 0 && ep >= 0 && event >= 0 && std.sys.linux_default_wait_mode() is .Pwait2 && {
+    let timer: i32 = provide { IoSys } { IoSys.timerfd_create(IO_MONOTONIC, IO_CLOEXEC) };
+    let ok: bool = got != 0 && ep >= 0 && event >= 0 && timer >= 0 && std.sys.linux_default_wait_mode() is .Pwait2 && {
         rt_store_u64(got, IO_EPOLL, ep.to_u64());
         rt_store_u64(got, IO_EVENT, event.to_u64());
+        rt_store_u64(got, IO_TIMER, timer.to_u64());
         rt_store_u64(got, IO_ONE, 1);
         let ev = IoEvent {};
         let a: u64 = io_event_addr(ev);
@@ -347,6 +369,7 @@ priv fn io_open_new(lot: u64) -> u64 {
     if got != 0 { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(got, bytes) }; }
     if ep >= 0 { let _ = provide { IoSys } { IoSys.close(ep) }; }
     if event >= 0 { let _ = provide { IoSys } { IoSys.close(event) }; }
+    if timer >= 0 { let _ = provide { IoSys } { IoSys.close(timer) }; }
     if won || old == IO_REFUSED { 0 } else { old }
 }
 
@@ -395,20 +418,10 @@ priv fn io_take(page: u64, io: u64, me: u64, events: u64, n: i64, idle: bool) ->
             rt_store_u64(z, SR_CHAIN, first);
             first = a;
             got = got + k;
-            work = work + if k == 1 { rt_load_u64(a, SR_TOOK) } else { IO_SHARE_NS }
+            work = work + if k == 1 { rt_load_u64(a, SR_TOOK) } else { STACK_SHARE_NS }
         }
     }
-    if got != 0 && idle && (got == 1 || work < IO_SHARE_NS) && pool_p_free(page) != 0 {
-        // Done sooner than another worker would be up.
-        loop (rec: u64 = first) {
-            if rec == 0 { break }
-            let next: u64 = rt_load_u64(rec, SR_CHAIN);
-            if !stack_push_own(page, me, rec) { stack_inject(page, rec) }
-            continue(next)
-        }
-    } else if got != 0 {
-        stack_enqueue_chain(page, first)
-    }
+    if got != 0 { if idle { stack_queue_idle(page, me, first, got, work) } else { stack_enqueue_chain(page, first) } }
     if kicked { io_kicked(io, idle && got == 0) }
     got
 }
@@ -480,10 +493,113 @@ priv fn io_get_up(page: u64, io: u64, me: u64) {
     if had != 1 { return () }
     // Nobody listens now. A worker that sleeps on its own word could, and the rescue thread does now and then.
     if pool_p_free(page) > 1 { let _ = pool_wake_parked_worker_on(page, me); }
-    if pool_ld(io + IO_WATCHED) == 0 {
-        std.rt.atomic_store_at<u64>(io + IO_WATCHED, 1, std.sync.Ordering.SeqCst);
-        pool_rescue_wake_from_peer(page)
+    io_have_watched(page, io)
+}
+
+/// Has the rescue thread look while no worker does, if that lasts. [[io_unwatch]] takes it back.
+@overflow(wrap)
+priv fn io_have_watched(page: u64, io: u64) {
+    if pool_ld(io + IO_WATCHED) != 0 { return () }
+    std.rt.mutex_lock_raw(io + IO_TIMER_LOCK);
+    pool_st(io + IO_WATCH_AT, std.rt.monotonic_ns() + IO_WATCH_NS);
+    std.rt.atomic_store_at<u64>(io + IO_WATCHED, 1, std.sync.Ordering.SeqCst);
+    io_timer_set(page, io);
+    std.rt.mutex_unlock_raw(io + IO_TIMER_LOCK)
+}
+
+@cold
+@overflow(wrap)
+priv fn io_unwatch(page: u64, io: u64) {
+    std.rt.mutex_lock_raw(io + IO_TIMER_LOCK);
+    if pool_ld(io + IO_WATCH_AT) != 0 {
+        pool_st(io + IO_WATCH_AT, 0);
+        std.rt.atomic_store_at<u64>(io + IO_WATCHED, 0, std.sync.Ordering.SeqCst);
+        io_timer_set(page, io)
     }
+    std.rt.mutex_unlock_raw(io + IO_TIMER_LOCK)
+}
+
+/// The rescue thread's sleep of `ns` nanoseconds (`0`: no limit), which also ends when a worker's timers or descriptors
+/// need it, or once [[POOL_RESCUE_GEN_OFF]] is not `gen`. `false`, and no time passed, where there is no such timer.
+@overflow(wrap)
+priv fn io_doze(page: u64, gen: u32, ns: u64) -> bool {
+    let io: u64 = io_of(page);
+    if io == 0 || std.os.target_os() != 0u8 { return false }
+    std.rt.mutex_lock_raw(io + IO_TIMER_LOCK);
+    pool_st(io + IO_DOZES_TO, if ns == 0 { std.u64.MAX } else { add_sat_u64(std.rt.monotonic_ns(), ns) });
+    pool_st(io + IO_DOZES_GEN, gen.to_u64());
+    std.rt.atomic_store_at<u64>(io + IO_DOZES, 1, std.sync.Ordering.SeqCst);
+    io_timer_set(page, io);
+    std.rt.mutex_unlock_raw(io + IO_TIMER_LOCK);
+    let rings = IoMoment {};
+    let a: u64 = io_moment_addr(rings);
+    let n: i64 = provide { IoSys } { IoSys.read(rt_load_u64(io, IO_TIMER).to_i32(), a, 8) };
+    let _ = std.u64.black_box(a);
+    std.rt.atomic_store_at<u64>(io + IO_DOZES, 0, std.sync.Ordering.SeqCst);
+    // The program may have closed descriptors that are not its own.
+    n >= 0 || io_errno() == std.os.EINTR
+}
+
+/// Sets the timer of the rescue thread, while it sleeps on it, to the first moment at which it has anything to do. For
+/// whoever holds [[IO_TIMER_LOCK]].
+@overflow(wrap)
+priv fn io_timer_set(page: u64, io: u64) {
+    if pool_ld(io + IO_DOZES) == 0 { return () }
+    let at: u64 = pool_ld(io + IO_DOZES_TO);
+    for asked in [pool_ld(stack_lot(page) + LOT_RESCUE_AT), pool_ld(io + IO_WATCH_AT)] {
+        if asked != 0 { at = std.num.min(at, asked) }
+    }
+    io_timer_at(io, at, IO_AT_MOMENT);
+    // Setting it takes back a ring nobody heard yet: that of [[io_ring]] counts all the same.
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    let gen: u32 = std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, std.sync.Ordering.SeqCst);
+    if gen.to_u64() != pool_ld(io + IO_DOZES_GEN) { io_timer_at(io, 1, 0) }
+}
+
+/// Has the timer ring at `at`, a moment or with no flag a time from now on (`std.u64.MAX`: never).
+@overflow(wrap)
+priv fn io_timer_at(io: u64, at: u64, flags: i32) {
+    if std.os.target_os() != 0u8 { return () }
+    let m = IoMoment {};
+    let a: u64 = io_moment_addr(m);
+    if at != std.u64.MAX {
+        rt_store_u64(a, 16, at / 1_000_000_000);
+        rt_store_u64(a, 24, at % 1_000_000_000)
+    }
+    let _ = provide { IoSys } { IoSys.timerfd_settime(rt_load_u64(io, IO_TIMER).to_i32(), flags, a, 0) };
+    let _ = std.u64.black_box(a);
+}
+
+/// Ends the rescue thread's [[io_doze]], after a change of [[POOL_RESCUE_GEN_OFF]]. `false` if it is in none. Takes no
+/// lock.
+@overflow(wrap)
+priv fn io_ring(page: u64) -> bool {
+    let io: u64 = io_of(page);
+    if io == 0 || pool_ld_seqcst(io + IO_DOZES) == 0 { return false }
+    io_timer_at(io, 1, 0);
+    true
+}
+
+/// Notes in [[LOT_RESCUE_AT]] the first moment at which a timer of slot `me`, of one whose worker is busy, or of slot 0
+/// is late, and has the rescue thread look then. The thread of slot 0 may be anywhere in the host's code.
+@cold
+@overflow(wrap)
+priv fn io_mind_timers(page: u64, io: u64, me: u64) {
+    let lot: u64 = stack_lot(page);
+    std.rt.mutex_lock_raw(io + IO_TIMER_LOCK);
+    // Either this sees that a worker got busy, or that one sees this value and comes here.
+    std.rt.atomic_store_at<u64>(lot + LOT_RESCUE_AT, std.u64.MAX, std.sync.Ordering.SeqCst);
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    let first: u64 = std.u64.MAX;
+    for s: u64 in 0..std.num.min(pool_active_slots(page), POOL_MAX_SLOTS) {
+        if s != 0 && s != me && pool_ld(page_deque_at(page, s) + DQ_BUSY) == DQ_IDLE { continue }
+        let soonest: u64 = pool_ld(lot_slot(lot, s) + LS_SOONEST);
+        if soonest != 0 && soonest < first { first = soonest; pool_st(lot + LOT_RESCUE_FOR, s) }
+    }
+    let at: u64 = if first == std.u64.MAX { 0 } else { first + TIMER_SLACK_NS };
+    std.rt.atomic_store_at<u64>(lot + LOT_RESCUE_AT, at, std.sync.Ordering.SeqCst);
+    io_timer_set(page, io);
+    std.rt.mutex_unlock_raw(io + IO_TIMER_LOCK)
 }
 
 /// Whether the workers of all `slots`, a mask of chunk `ci`, sleep in `epoll_wait`.
@@ -504,7 +620,11 @@ priv fn io_all_sleep(page: u64, ci: u64, slots: u64) -> bool {
 priv fn io_sleep(page: u64, io: u64, me: u64, ns: u64) -> bool {
     let b = IoBatch {};
     let a: u64 = io_batch_addr(b);
+    let long: u64 = lot_slot(stack_lot(page), me) + LS_IO_LONG;
+    let began: u64 = if pool_ld(long) == 0 { 0 } else { std.rt.monotonic_ns() };
+    if began != 0 && pool_ld(io + IO_WATCH_AT) != 0 { io_unwatch(page, io) }
     let n: i64 = io_ask(io, a, if ns == 0 { std.u64.MAX } else { ns });
+    if began != 0 && n > 0 && std.rt.monotonic_ns() - began < IO_REST_NS { pool_st(long, 0) }
     io_get_up(page, io, me);
     let got: u64 = io_take(page, io, me, a + 16, n, true);
     let _ = std.u64.black_box(a);
@@ -526,11 +646,16 @@ priv fn io_try(page: u64, me: u64) -> u64 {
 @overflow(wrap)
 priv fn io_rest(page: u64, me: u64) -> bool {
     if pool_any_work_on(page) || me >= pool_ld(page + POOL_WIDTH_OFF) || pool_search_leave_on(page, me) { return false }
+    let long: u64 = lot_slot(stack_lot(page), me) + LS_IO_LONG;
+    if pool_ld(long) != 0 { return false }
     let soonest: u64 = stack_soonest(page, me);
     let left: u64 = if soonest == 0 { IO_REST_NS } else { sub_sat_u64(soonest, std.rt.monotonic_ns()) };
     let _ = pool_p_release_on(page, me);
     turn_give_back(page);
-    if left != 0 { let _ = pool_park_inner_on(page, me, 0, 0, 0, std.num.min(left, IO_REST_NS)); }
+    if left != 0 {
+        let (woken, slept, _) = pool_park_inner_on(page, me, 0, 0, 0, std.num.min(left, IO_REST_NS));
+        if slept && !woken && left >= IO_REST_NS { pool_st(long, 1) }
+    }
     true
 }
 
@@ -562,6 +687,7 @@ priv fn io_minds_others(page: u64, me: u64) -> bool { (pool_ld(lot_slot(stack_lo
 priv fn io_rescue(page: u64) -> u64 {
     let io: u64 = io_of(page);
     if io == 0 || pool_ld(io + IO_WATCHED) == 0 { return 0 }
+    pool_st(io + IO_WATCH_AT, 0);
     let asked: bool = std.rt.atomic_swap_at<u64>(io + IO_ASKED, 0, std.sync.Ordering.Relaxed) != 0;
     if pool_ld_seqcst(io + IO_ASLEEP) == 0 {
         if !asked { let _ = io_look(page, io, POOL_MAX_SLOTS); }
