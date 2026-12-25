@@ -1,0 +1,249 @@
+namespace std.rt;
+
+/// A page whose four tokens are held and whose lot is all zeros, and that lot. Free both.
+priv fn light_page() -> (u64, u64) {
+    let page = lent_page(4, 4)
+    let lot = r5_zero_buf(LOT_SLOTS + POOL_SLOTS * LOT_SLOT_STRIDE)
+    pool_st(page + POOL_LOT_OFF, lot)
+    (page, lot)
+}
+
+/// Has the pool with `lot` find all four tokens held by hogs for long enough.
+priv fn light_begin(lot: u64) { for _ in 0..LIGHT_JUDGE_LOOKS { light_judge(lot, 4, 4) } }
+
+/// `n` records at `recs`, linked in their order. Every one but `heavy` is light.
+priv fn light_chain(recs: u64, n: u64, heavy: u64) {
+    for i in 0..n {
+        let rec = recs + i * STACK_RECORD_BYTES
+        rt_store_u64(rec, SR_LIGHT, if i == heavy { 0 } else { 1 })
+        rt_store_u64(rec, SR_CHAIN, if i + 1 == n { 0 } else { rec + STACK_RECORD_BYTES })
+    }
+}
+
+test "beside jobs that compute, light stacks wait in a list of their own, the first one first" {
+    let (page, lot) = light_page()
+    defer rt_free(page)
+    defer rt_free(lot)
+    let recs = r5_zero_buf(4 * STACK_RECORD_BYTES)
+    defer rt_free(recs)
+    light_chain(recs, 4, 1)
+
+    assert light_sort(page, recs, true) == recs && light_count(page) == 0 && pool_p_free(page) == 0
+    light_begin(lot)
+    let others = light_sort(page, recs, true)
+
+    assert others == recs + STACK_RECORD_BYTES && rt_load_u64(others, SR_CHAIN) == 0
+    assert light_count(page) == 3 && pool_any_work_on(page) && pool_p_free(page) == 1
+    assert [light_pop(lot), light_pop(lot), light_pop(lot), light_pop(lot)]
+        == [recs, recs + 2 * STACK_RECORD_BYTES, recs + 3 * STACK_RECORD_BYTES, 0]
+    assert !light_waits(page) && rt_load_u64(lot, LOT_LIGHT_TAIL) == 0
+}
+
+test "light stacks go to the list once hogs held most tokens for three looks, until they hold less than half" {
+    let (page, lot) = light_page()
+    defer rt_free(page)
+    defer rt_free(lot)
+    let seen: Vec<bool> = []
+    for hogs in [6u64, 8, 5, 6, 7, 8, 4, 3, 6, 6, 6, 0] {
+        light_judge(lot, hogs, 8)
+        seen.push(light_is_on(page))
+    }
+    assert seen == [false, false, false, false, false, true, true, false, false, false, true, false]
+}
+
+test "one slow run does not make a light stack a heavy one, and two in a row do" {
+    let rec = r5_zero_buf(STACK_RECORD_BYTES)
+    defer rt_free(rec)
+    light_note(rec, 1000)
+    light_note(rec, 5 * LIGHT_NS)
+    assert rt_load_u64(rec, SR_LIGHT) != 0
+    light_note(rec, 1000)
+    light_note(rec, 5 * LIGHT_NS)
+    light_note(rec, 5 * LIGHT_NS)
+    assert rt_load_u64(rec, SR_LIGHT) == 0
+}
+
+/// Gives slot `s` the one light place of `page`, and a stack more to wait for one.
+priv fn light_hold(page: u64, lot: u64, s: u64, rec: u64) {
+    pool_st(page + POOL_LIGHT_OFF, 1)
+    pool_st(lot + LOT_LIGHT_TAKEN, 1)
+    pool_st(lot_slot(lot, s) + LS_LIGHT, 1)
+    light_begin(lot)
+    light_chain(rec, 1, 1)
+    let _ = light_sort(page, rec, true)
+}
+
+test "a job that computes or blocks its thread leaves its light place to the next stack" {
+    for blocks in [false, true] {
+        let (page, lot) = light_page()
+        defer rt_free(page)
+        defer rt_free(lot)
+        let rec = r5_zero_buf(STACK_RECORD_BYTES)
+        defer rt_free(rec)
+        light_hold(page, lot, 2, rec)
+        let now = std.rt.monotonic_ns()
+        pool_st(lot + LOT_LIGHT_AT, now)
+        assert light_scan(page, lot, now) == 2 && pool_ld(lot_slot(lot, 2) + LS_LIGHT) == 1
+
+        if blocks {
+            light_leave(page, 2)
+        } else {
+            pool_st(pool_slot_stats_addr(page, 2) + ST_HOG_ON, 1)
+            let _ = light_scan(page, lot, now)
+        }
+
+        assert pool_ld(lot_slot(lot, 2) + LS_LIGHT) == 0 && pool_ld(lot + LOT_LIGHT_TAKEN) == 0
+        assert pool_ld(page + POOL_LIGHT_OFF) >= 1 && light_count(page) == 1
+    }
+}
+
+test "a pass that finds no worker for a light place asks for another pass only while it opens places" {
+    let (page, lot) = light_page()
+    defer rt_free(page)
+    defer rt_free(lot)
+    let rec = r5_zero_buf(STACK_RECORD_BYTES)
+    defer rt_free(rec)
+    light_begin(lot)
+    light_chain(rec, 1, 1)
+    let _ = light_sort(page, rec, true)
+    let asked: u64 = 0
+    for _ in 0..20u64 {
+        std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 0, .SeqCst)
+        let _ = light_scan(page, lot, std.rt.monotonic_ns())
+        asked = asked + std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst).to_u64()
+    }
+    assert asked <= 4 && pool_ld(page + POOL_LIGHT_OFF) <= 4
+}
+
+test "a light stack behind a job that computes is found, and one behind a job that ends soon is left alone" {
+    let (page, lot) = light_page()
+    defer rt_free(page)
+    defer rt_free(lot)
+    let rec = r5_zero_buf(STACK_RECORD_BYTES)
+    defer rt_free(rec)
+    let ring = r5_zero_buf(RING_BLOCK_BYTES)
+    defer rt_free(ring)
+    let d = page_deque_at(page, 3)
+    rt_store_u64(d, DQ_RING, ring)
+    rt_store_u64(rec, SR_LIGHT, 1)
+    pool_write_job_raw(ring, PoolJob { code: STACK_JOB, live: 0, pay: 8, tag: 0, e0: rec, e1: 0, e2: 0, e3: 0, e4: 0 }, 0)
+    pool_st(d + DQ_BOTTOM, 1)
+    assert light_left(page) == 0
+    pool_st(pool_slot_stats_addr(page, 3) + ST_HOG_ON, 1)
+    assert light_left(page) == d
+    rt_store_u64(rec, SR_LIGHT, 0)
+    assert light_left(page) == 0
+}
+
+/// The middle one of how late, in microseconds, jobs woke that sleep for 5 ms over and over beside three times as many
+/// jobs that compute as the pool is wide.
+priv fn light_lateness() -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let end = std.rt.monotonic_ns() + 400_000_000
+    let late: Vec<u64> = scope {
+        let hogs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..3 * std.tasks.Tasks.width() {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                while std.rt.monotonic_ns() < end { compute_for(10_000_000 + i * 1_000_000); doze(100) }
+            }
+            hogs.push_linear(move t)
+        }
+        let naps: Vec<std.tasks.Task<Vec<u64>, std.tasks.NoError>> = []
+        for _ in 0..8u64 {
+            let t: std.tasks.Task<Vec<u64>, std.tasks.NoError> = fork {
+                let late: Vec<u64> = []
+                while std.rt.monotonic_ns() < end {
+                    let start = std.rt.monotonic_ns()
+                    doze(5000)
+                    late.push((std.rt.monotonic_ns() - start) / 1000 - 5000)
+                }
+                late
+            }
+            naps.push_linear(move t)
+        }
+        let late: Vec<u64> = []
+        for t in move naps { for us in t.join_ok() { late.push(us) } }
+        for t in move hogs { t.join_ok() }
+        late
+    }
+    late.sort()
+    if late.len() == 0 { std.u64.MAX } else { late[late.len() / 2] }
+}
+
+/// `0` if jobs that only sleep wake on time beside many that compute, in one of five looks: the host may be busy.
+priv fn light_on_time() -> i32 {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        if !jobs_leave() { return 0 }
+        for _ in 0..5u64 { if light_lateness() < 3000 { break 0 } } else { 1 }
+    }
+}
+
+@timeout(ms: 60000)
+test "jobs that sleep wake on time beside more jobs that compute than there are CPUs" {
+    if std.os.target_os() != 0 { return }
+    let cpus = std.rt.cpu_count()
+    assert fresh_pool_child(4, 4, || -> i32 { light_on_time() })? == 0
+    if cpus >= 8 { assert fresh_pool_child(cpus, 4, || -> i32 { light_on_time() })? == 0 }
+}
+
+/// The middle one of how long, in microseconds, a byte takes to a job and back beside a job that computes for each
+/// token, with a pause before each.
+priv fn light_round_trip() -> u64 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Net } {
+    let (a, b) = tcp_pair() ?? return std.u64.MAX
+    let stop = std.sync.Atomic.new(false)
+    let took: Vec<u64> = scope {
+        let hogs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..std.tasks.Tasks.width() {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { while !stop.load(.Relaxed) { chain_compute(1000) } }
+            hogs.push_linear(move t)
+        }
+        doze(20_000)
+        let echo: std.tasks.Task<(), std.tasks.NoError> = fork { light_echo(b) }
+        let ask: std.tasks.Task<Vec<u64>, std.tasks.NoError> = fork { light_ask(a, 100) }
+        let took = ask.join_ok()
+        echo.join_ok()
+        stop.store(true, .Relaxed)
+        for t in move hogs { t.join_ok() }
+        took
+    }
+    took.sort()
+    if took.len() < 100 { std.u64.MAX } else { took[50] }
+}
+
+priv fn light_echo(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(1)
+    loop {
+        buf.clear()
+        if (std.sys.Net.recv_upto(fd, mut buf, 1) ?? 0) == 0 { break }
+        if !(try { std.sys.Net.send(fd, buf.view_of())?; true } catch { std.sys.IoError { .. } => false }) { break }
+    }
+}
+
+/// How long each of `n` round trips took, or fewer if the connection broke.
+priv fn light_ask(raw: i32, n: u64) -> Vec<u64> needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(1)
+    let took: Vec<u64> = []
+    for _ in 0..n {
+        doze(1000)
+        let start = std.rt.monotonic_ns()
+        if !(try { std.sys.Net.send(fd, b"x")?; true } catch { std.sys.IoError { .. } => false }) { break }
+        buf.clear()
+        if (std.sys.Net.recv_upto(fd, mut buf, 1) ?? 0) == 0 { break }
+        took.push((std.rt.monotonic_ns() - start) / 1000)
+    }
+    took
+}
+
+@timeout(ms: 60000)
+test "a message reaches a job without delay while a job that computes holds each token" {
+    if std.os.target_os() != 0 { return }
+    assert fresh_pool_child(4, 4, || -> i32 {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Net.Live } {
+            if !jobs_leave() { return 0 }
+            for _ in 0..5u64 { if light_round_trip() < 1000 { break 0 } } else { 1 }
+        }
+    })? == 0
+}

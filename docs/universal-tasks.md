@@ -19,8 +19,8 @@ external limits apply (`max_concurrency`, a bounded `Channel`). The runtime deci
 
 ## Consequence for memory
 
-By rule 3, a program that only computes can run up to `2 * width()` tasks at once. Bound tasks that use much
-memory with `scope(max_concurrency = N)`.
+By rule 3, up to `2 * width()` tasks that compute can run at once, or `3 * width()` if they also wait. Bound tasks that
+use much memory with `scope(max_concurrency = N)`.
 
 ## Acceptance
 
@@ -59,9 +59,8 @@ A rival still wins, or draws, in these cases (measured 2026-12-24 on a 24-CPU Ry
   500 ns per item and a channel of 1, and 15 % more with 20 us per item and a channel of 64. With four chains Blood
   is faster.
 - `par_map` over 4,000,000 items of 1 ns: a draw with Rayon on an idle host, 15 to 20 % more time on a loaded one.
-- More tasks that compute than CPUs: a task that wakes then waits in the queue behind them. With 12 such tasks on 8 CPUs
-  half of the sleeping tasks wake 11 ms late or more. A pool that keeps a thread for each waiting task wakes them
-  after 0.07 ms, but starts no new task before one of the 12 ends.
+- More tasks that compute than CPUs: the slowest 1 % of sleepers wake up to 3 times as late as with a thread
+  each. The medians are equal.
 
 ## Limits
 
@@ -77,6 +76,10 @@ These waits hold their thread. They do not hold a CPU or a place in the pool, bu
 - each wait below a C frame, for example in a callback that C calls
 - each wait in a program with a memory check (`BLOOD_RT_SCRUB`, `BLOOD_RT_NOCACHE`, ASan), lockdep or an allocation
   profile. Thus the tests in these modes do not test the waits without a thread.
+
+Beside tasks that compute, a task wakes on time if one of its last two runs took less than 1 ms
+(`std/rt/light.blood`). If not, it queues with them, as a new task does. So do the tasks that wake in the first 10 ms
+after others begin to compute: they can be 40 ms late, once.
 
 An item of a `par_*` that waits for a contended `Mutex` also holds the items that its job claimed: about 1 us of
 them. After one blocking call of more than 50 us, a job of the same `par_*` calls another job before its next

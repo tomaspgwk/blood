@@ -230,7 +230,7 @@ pub const POOL_DEEP_PARKED_OFF: u64 = 37504;
 /// Total held count is `popcount(mask)`, so every take, retake, and release updates slot ownership
 /// and the global count in one atomic CAS with no intermediate busy state (immune to step-budget or
 /// `@export` traps mid-transition). Shares its 128-byte cache line (`37632..37760`) with nothing but
-/// `POOL_LENT_OFF`, `POOL_HOGS_OFF` and `POOL_CPUS_OFF`.
+/// `POOL_LENT_OFF`, `POOL_HOGS_OFF`, `POOL_CPUS_OFF` and `POOL_LIGHT_OFF`.
 pub const POOL_P_MASK_OFF: u64 = 37632;
 /// Tokens on loan beyond `POOL_TARGET_OFF` ([[pool_lent_due]]). Written only by the rescue thread. It
 /// shares the token mask's line because whoever reads it reads the mask too.
@@ -240,6 +240,8 @@ priv const POOL_LENT_OFF: u64 = 37640;
 priv const POOL_HOGS_OFF: u64 = 37648;
 /// The CPUs the process could run on when the pool started. `0` on a page nobody started.
 priv const POOL_CPUS_OFF: u64 = 37656;
+/// How many tokens may be held beyond all of these for stacks that need a CPU for a moment only ([[light_open]]).
+priv const POOL_LIGHT_OFF: u64 = 37664;
 /// Active detached workers (`slot >= 1`) currently scanning for work (never incremented by slot 0).
 /// Throttled by `2 * searching < target`; isolated on its own 128-byte cache line (`37760..37888`).
 priv const POOL_SEARCHING_OFF: u64 = 37760;
@@ -2340,7 +2342,7 @@ priv fn pool_target_on(page: u64) -> u64 {
     if t != 0 { t } else { std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire) }
 }
 
-/// How many tokens may be held on `page`: the target plus what is on loan and what hogs hold.
+/// How many tokens may be held on `page`: the target plus what is on loan, what hogs hold and the light places.
 /// [[pool_width]] answers the target alone, so no program ever sizes itself by a loan that goes back.
 @inline
 @overflow(wrap)
@@ -2348,6 +2350,7 @@ priv fn pool_p_limit_on(page: u64) -> u64 {
     pool_target_on(page)
         + std.rt.atomic_load_at<u64>(page + POOL_LENT_OFF, .Acquire)
         + std.rt.atomic_load_at<u64>(page + POOL_HOGS_OFF, .Acquire)
+        + std.rt.atomic_load_at<u64>(page + POOL_LIGHT_OFF, .Acquire)
 }
 
 /// Wrapping 64-bit addition for generation counters updated inside `@overflow(trap)` helpers.
@@ -2673,6 +2676,7 @@ priv fn pool_p_give(page: u64, me: u64) -> bool {
 /// work a waker left asleep at the token cap cannot strand behind the release.
 @overflow(trap)
 priv fn pool_p_release_on(page: u64, me: u64) -> bool {
+    if pool_ld(page + POOL_LIGHT_OFF) != 0 { light_leave(page, me) }
     let gave = pool_p_give(page, me)
     if gave {
         // A paced thief whose job waits looks for nothing now, and must not hide queued jobs from the handoff.
@@ -3944,11 +3948,9 @@ priv fn pool_clotmon_rearm_if_disarmed(page: u64) {
 /// Gives the thread in the stats line `st` its usual turns back.
 @inline
 priv fn pool_hog_end(st: u64) {
-    let tid: u64 = pool_ld(st + ST_HOG_TID);
-    if tid != 0u64 {
-        pool_st(st + ST_HOG_TID, 0u64);
-        let _ = thread_set_turn(tid.to_i32(), 0)
-    }
+    if pool_ld(st + ST_HOG_TID) == 0 { return () }
+    let tid: u64 = std.rt.atomic_swap_at<u64>(st + ST_HOG_TID, 0, std.sync.Ordering.AcqRel);
+    if tid != 0 { let _ = thread_set_turn(tid.to_i32(), 0); }
 }
 
 /// The places the pool keeps for other jobs beside its hogs.
@@ -4051,12 +4053,13 @@ priv fn pool_hog_scan(page: u64, now_ns: u64, mut lanes: Lanes, queued: bool) {
             pool_hog_end(st)
         }
     }
-    if lot != 0 && pool_ld(lot + LOT_HOGS) != hogs { pool_st(lot + LOT_HOGS, hogs) }
+    if lot != 0 { light_judge(lot, hogs, target) }
     let due: u64 = lanes_look(mut lanes, now_ns, target, hogs, passed, queued);
+    let light: u64 = light_scan(page, lot, now_ns);
     if stops {
         if !queued { due = std.num.min(sub_sat_u64(hogs, target), target) }
         // One for each hog too many and for each job that waits, whatever [[Lanes]] would let pass.
-        turns_stop(page, lot, std.num.min(due, sub_sat_u64(hogs, target) + pool_waiting_on(page, target)), now_ns)
+        turns_stop(page, lot, std.num.min(due, sub_sat_u64(hogs, target) + pool_waiting_on(page, target)) + if narrow { light } else { 0 }, now_ns)
     }
     let had: u64 = pool_ld(page + POOL_HOGS_OFF);
     if due != had {
@@ -4563,6 +4566,7 @@ priv fn pool_rescue_main(page: u64) -> u64 {
         std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, 0, std.sync.Ordering.SeqCst);
         std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, .SeqCst);
         std.rt.atomic_store_at<u64>(page + POOL_HOGS_OFF, 0, .SeqCst);
+        if stack_lot(page) != 0 { light_judge(stack_lot(page), 0, 1) }
         // Stay alive in state 2 running minimal reaping/replacement/deferred-spawn until pool
         // shutdown (`POOL_RESCUE_STATE_OFF != 2`) or clean return; exiting on a trap cap would
         // leave channel receivers and mutex contenders parked on independent futexes without a
@@ -5328,7 +5332,7 @@ priv fn pool_queued(page: u64, spawned: u64) -> u64 {
         let bs: u64 = std.rt.atomic_load_at<u64>(d + DQ_BOTTOM, std.sync.Ordering.Acquire);
         total = total + sub_sat_u64(bs, ts)
     }
-    total + pool_inj_live_count_on(page)
+    total + pool_inj_live_count_on(page) + light_count(page)
 }
 
 /// Computes how many additional detached workers are needed so every stealable job across all
@@ -5821,6 +5825,7 @@ priv fn pool_start_init_body(page: u64, cpus: u64, limit: u64, quota_cpus: u64, 
     std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 0, std.sync.Ordering.SeqCst);
     pool_st(page + POOL_LENT_OFF, 0);
     pool_st(page + POOL_HOGS_OFF, 0);
+    pool_st(page + POOL_LIGHT_OFF, 0);
     pool_st(page + POOL_CPUS_OFF, cpus);
     let width: u64 = if slot0_ok { cap } else { 1 };
     let base_target: u64 = if slot0_ok { std.num.min(base_want, cap) } else { 1 };
@@ -6244,6 +6249,11 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64, again: bool) {
                 tls_clear_reent_flags(PROF_TLS_ACTIVE)
             }
         }
+        if boot_cleared && pool_ld(page + POOL_LIGHT_OFF) != 0 && light_turn(page, slot) {
+            rt_store_u64(ctx_a, WCTX_CONSEC, 0);
+            let _ = pool_search_leave_on(page, slot);
+            continue(0)
+        }
         let holds = pool_p_take(page, slot);
         if !boot_cleared {
             // Clear `POOL_BOOTING_OFF` right after `pool_p_take` so the reservation hands straight
@@ -6296,6 +6306,7 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64, again: bool) {
                 if pool_p_over(page) { let _ = pool_p_release_on(page, slot) }
                 continue(0)
             }
+            if light_waits(page) && light_share(page, slot) { continue(0) }
             let crowded: bool = pool_crowded_on(page, slot);
             if crowded {
                 let (was_s, was_last) = pool_search_dec_on(page, slot);
@@ -6678,7 +6689,7 @@ priv fn pool_retire_claim_one_on(page: u64) -> PoolJob {
             pool_lock_no_hint(ilock, iowner);
             let ij: PoolJob = pool_inj_take_locked_on(page, 0, 0, 0);
             std.rt.mutex_unlock_at(ilock, iowner);
-            ij
+            if ij.code == 0 { light_claim(page) } else { ij }
         } else { claimed }
     };
     pool_spawn_unlock_and_recheck_wake_only(page, true);
@@ -7182,6 +7193,8 @@ priv fn pool_slot_may_retire_on(page: u64, slot: u64) -> bool {
 /// external wake, without its wake sequence advancing, and with no queued work remaining.
 @overflow(trap)
 priv fn pool_park_idle_on(page: u64, slot: u64) -> bool {
+    // The host lets a thread with usual turns in at once beside those with long ones, so it must have them by its wake.
+    pool_hog_end(pool_slot_stats_addr(page, slot));
     turn_give_back(page);
     let soonest: u64 = stack_soonest(page, slot);
     if soonest != 0 {
@@ -8800,7 +8813,7 @@ priv fn pool_own_work(d: u64) -> bool {
 /// Whether any initialized deque or the injector on `page` holds a job.
 @overflow(trap)
 priv fn pool_any_work_on(page: u64) -> bool {
-    if pool_inj_has_work_on(page) { return true }
+    if pool_inj_has_work_on(page) || light_waits(page) { return true }
     let active: u64 = pool_active_slots(page);
     for slot: u64 in 0u64..active {
         if pool_own_work(page_deque_at(page, slot)) { break true }

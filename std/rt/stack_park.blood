@@ -107,8 +107,6 @@ priv const LOT_MADE: u64 = 48
 /// When the rescue thread looks at the timers next, `0` for not at all, and for which slot.
 priv const LOT_RESCUE_AT: u64 = 128
 priv const LOT_RESCUE_FOR: u64 = 136
-/// How many slots the last [[pool_hog_scan]] found held by a hog.
-priv const LOT_HOGS: u64 = 256
 /// When a worker was last woken for a token beyond the target.
 priv const LOT_CALLED_AT: u64 = 320
 priv const LOT_BUCKETS: u64 = 4096
@@ -430,7 +428,6 @@ priv fn stack_wait_on(page: u64, addr: u64, expect: u32, deadline: u64) -> bool 
         // What it did may itself have had to wait.
         me = rt_load_u64(rec, SR_SLOT)
     }
-    if stack_is_crowded_out(page, lot) { lane_shut(); return false }
     let ready: u64 = stack_next(page, me);
     if ready == 0 { lane_shut() }
     let home: u64 = rt_load_u64(rec, SR_HOME);
@@ -473,15 +470,6 @@ priv fn stack_may_wait(page: u64, lot: u64, me: u64) -> bool {
     if (tls_get(TLS_FLAGS) & (TLS_FLAG_UNWIND_LOCKS_MASK | TLS_FLAG_PREEMPT_ACTIVE)) != 0 { return false }
     if tls_get(TLS_DET_SCHED) != 0 || tls_get(HOT_LEASE_OFF) != 0 { return false }
     (pool_ld(page_deque_at(page, me) + DQ_BLK_GEN) & 1) == 0
-}
-
-/// Whether a job had better wait on its thread. Where hogs hold most tokens a ready stack would wait for one, while
-/// the host runs a thread that wakes at once. A few jobs may have such a thread.
-@inline
-@overflow(wrap)
-priv fn stack_is_crowded_out(page: u64, lot: u64) -> bool {
-    let target: u64 = pool_target_on(page);
-    pool_ld(lot + LOT_HOGS) * 4 >= target * 3 && pool_ld(page + POOL_SPAWNED_OFF) < 2 * target
 }
 
 /// The stack the running job left for itself to switch to ([[stack_keep]]), or `0`. Every [[POOL_INJ_POLL_TICK]]
@@ -536,6 +524,7 @@ priv fn stack_note_run(rec: u64) {
     let most: u64 = std.num.min(messages * STACK_QUICK_NS, STACK_QUICK_MOST_NS);
     let took: u64 = std.rt.monotonic_ns() - since;
     rt_store_u64(rec, SR_TOOK, took);
+    light_note(rec, took);
     // One slow run may be the host's doing.
     rt_store_u64(rec, SR_QUICK, if took < most { STACK_QUICK_LOOKS } else { sub_sat_u64(rt_load_u64(rec, SR_QUICK), 1) })
 }
@@ -810,22 +799,28 @@ priv fn stack_unlist(b: u64, rec: u64) {
     if next == 0 { rt_store_u64(b, BK_TAIL, prev) } else { rt_store_u64(next, SR_PREV, prev) }
 }
 
-/// Queues the stacks linked by [[SR_CHAIN]] from `first`, then wakes workers for them once.
+/// Queues the stacks linked by [[SR_CHAIN]] from `first`, then wakes workers for them once. `idle`: the caller looks for
+/// jobs next.
 @overflow(wrap)
-priv fn stack_enqueue_chain(page: u64, first: u64) {
+priv fn stack_enqueue_chain(page: u64, first: u64, idle: bool = false) {
     let own: u64 = tls_get(TLS_STACK);
     let me: u64 = if own != 0 { rt_load_u64(own, SR_SLOT) } else { pool_slot_peek(page) };
     if rt_load_u64(first, SR_CHAIN) == 0 && stack_keep(page, me, first) { return () }
     let since: u64 = if own == 0 { 0 } else { rt_load_u64(own, SR_SINCE) };
     let began: u64 = if since == 0 { 0 } else { std.rt.monotonic_ns() };
-    loop (rec: u64 = first) {
+    let others: u64 = light_sort(page, first, idle);
+    // A worker without a token would go to sleep on them.
+    let stays: bool = !idle || pool_slot_holds_p(page, me);
+    loop (rec: u64 = others) {
         if rec == 0 { break }
         let next: u64 = rt_load_u64(rec, SR_CHAIN);
-        if !stack_push_own(page, me, rec) { stack_inject(page, rec) }
+        if !stays || !stack_push_own(page, me, rec) { stack_inject(page, rec) }
         continue(next)
     }
-    std.sync.fence(std.sync.Ordering.SeqCst);
-    stack_call(page);
+    if others != 0 {
+        std.sync.fence(std.sync.Ordering.SeqCst);
+        stack_call(page)
+    }
     // The job did not compute meanwhile: a slow wake must not make it look like one that does.
     if since != 0 { rt_store_u64(own, SR_SINCE, since + (std.rt.monotonic_ns() - began)) }
 }
@@ -834,7 +829,13 @@ priv fn stack_enqueue_chain(page: u64, first: u64) {
 /// `me`, which has nothing else to do.
 @overflow(wrap)
 priv fn stack_queue_idle(page: u64, me: u64, first: u64, n: u64, work: u64) {
-    if (n != 1 && work >= STACK_SHARE_NS) || pool_p_free(page) == 0 { stack_enqueue_chain(page, first); return () }
+    // Beside hogs, and with no token to spare, its worker may lose the one it has before it comes to the last of them.
+    if (n != 1 && work >= STACK_SHARE_NS) || !pool_p_take(page, me)
+        || (light_is_on(page) && pool_p_free(page) == 0)
+    {
+        stack_enqueue_chain(page, first, true);
+        return ()
+    }
     // Done sooner than another worker would be up.
     loop (rec: u64 = first) {
         if rec == 0 { break }
@@ -967,6 +968,8 @@ priv fn stack_make(rec: u64, me: u64, again: bool) {
     rt_store_u64(rec, SR_SINCE, 0);
     rt_store_u64(rec, SR_RUNS, 0);
     rt_store_u64(rec, SR_TOOK, std.u32.MAX.to_u64());
+    // Nobody knows it yet, and most jobs that wait at all do so soon.
+    rt_store_u64(rec, SR_LIGHT, 1);
     for i: u64 in 0..22 { rt_store_u64(rec, SR_WORDS + i * 8, 0) }
     rt_store_u64(rec, SR_SCOPE, 0);
     rt_store_u64(rec, SR_ARENA, 0);

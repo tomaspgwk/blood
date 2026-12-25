@@ -483,6 +483,15 @@ priv fn io_kicked(io: u64, mine: bool) {
     if left != 0 && pool_ld_seqcst(io + IO_ASLEEP) != 0 { io_kick(io, left) }
 }
 
+/// How many workers may sleep in `epoll_wait`: one for each free token, and one where only a light place is left for what
+/// it hears of.
+@inline
+@overflow(wrap)
+priv fn io_listeners(page: u64) -> u64 {
+    let free: u64 = pool_p_free(page);
+    if free == 0 && light_is_on(page) { 1 } else { free }
+}
+
 /// Announces that slot `me`'s worker is going to sleep in `epoll_wait`, and returns the reactor. A fence and a last
 /// look for work have to follow, then [[io_sleep]] or [[io_get_up]]. `0` where it has to sleep on its own word: there
 /// is no reactor, or as many sleep there as could go on with a job. One more would only take events from those who
@@ -491,7 +500,7 @@ priv fn io_kicked(io: u64, mine: bool) {
 priv fn io_lie_down(page: u64, me: u64) -> u64 {
     let io: u64 = io_of(page);
     if io == 0 { return 0 }
-    if std.rt.atomic_fetch_add_at<u64>(io + IO_ASLEEP, 1, std.sync.Ordering.SeqCst) >= pool_p_free(page) {
+    if std.rt.atomic_fetch_add_at<u64>(io + IO_ASLEEP, 1, std.sync.Ordering.SeqCst) >= io_listeners(page) {
         let _ = std.rt.atomic_fetch_sub_at<u64>(io + IO_ASLEEP, 1, std.sync.Ordering.SeqCst);
         return 0
     }
@@ -520,7 +529,7 @@ priv fn io_make_room() {
 @overflow(wrap)
 priv fn io_missed(page: u64) -> bool {
     let io: u64 = io_of(page);
-    io != 0 && pool_ld_seqcst(io + IO_ASLEEP) == 0 && pool_p_free(page) != 0
+    io != 0 && pool_ld_seqcst(io + IO_ASLEEP) == 0 && io_listeners(page) != 0
 }
 
 @overflow(wrap)
