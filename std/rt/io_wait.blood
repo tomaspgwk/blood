@@ -638,9 +638,11 @@ priv fn io_mind_timers(page: u64, io: u64, me: u64) {
     for s: u64 in 0..std.num.min(pool_active_slots(page), POOL_MAX_SLOTS) {
         if s != 0 && s != me && pool_ld(page_deque_at(page, s) + DQ_BUSY) == DQ_IDLE { continue }
         let soonest: u64 = pool_ld(lot_slot(lot, s) + LS_SOONEST);
-        if soonest != 0 && soonest < first { first = soonest; pool_st(lot + LOT_RESCUE_FOR, s) }
+        if soonest == 0 { continue }
+        let late: u64 = soonest + timer_slack(page, s);
+        if late < first { first = late; pool_st(lot + LOT_RESCUE_FOR, s) }
     }
-    let at: u64 = if first == std.u64.MAX { 0 } else { first + TIMER_SLACK_NS };
+    let at: u64 = if first == std.u64.MAX { 0 } else { first };
     std.rt.atomic_store_at<u64>(lot + LOT_RESCUE_AT, at, std.sync.Ordering.SeqCst);
     io_timer_set(page, io);
     std.rt.mutex_unlock_raw(io + IO_TIMER_LOCK)

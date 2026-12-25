@@ -152,7 +152,7 @@ priv const TIMER_SLOTS: u64 = 1_048_576
 priv const TIMER_BYTES: u64 = 16
 /// Timers one pass fires, so a worker gets to run some of what it woke.
 priv const TIMER_BATCH: u64 = 256
-/// How late a timer may be before the rescue thread fires it for a busy worker.
+/// How late a timer may be before the rescue thread fires it for a busy worker, which may do so itself ([[timer_slack]]).
 priv const TIMER_SLACK_NS: u64 = 1_000_000
 
 /// `std.hot.TLS_HELD_HOT_LEASE`, which a program without `std.hot` does not have.
@@ -1337,6 +1337,14 @@ priv fn stack_sleep_ns(page: u64, me: u64) -> u64 {
     1
 }
 
+/// [[TIMER_SLACK_NS]], or none for a slot whose job computes for longer than that.
+@inline
+@overflow(wrap)
+priv fn timer_slack(page: u64, s: u64) -> u64 {
+    let st: u64 = pool_slot_stats_addr(page, s);
+    if st != 0 && pool_ld(st + ST_HOG_ON) != 0 { 0 } else { TIMER_SLACK_NS }
+}
+
 /// The rescue thread's look at the timers of busy workers and of slot 0, whose thread may be anywhere in the
 /// host's code: fires what is late, and returns how long from `now` until it has to look again, or `0` for not at
 /// all.
@@ -1348,7 +1356,7 @@ priv fn stack_rescue_timers(page: u64, now: u64) -> u64 {
     if io != 0 {
         for s: u64 in 0..std.num.min(pool_active_slots(page), POOL_MAX_SLOTS) {
             let soonest: u64 = pool_ld(lot_slot(lot, s) + LS_SOONEST);
-            if soonest != 0 && soonest + TIMER_SLACK_NS <= now { stack_fire_due(page, s, now, false) }
+            if soonest != 0 && soonest + timer_slack(page, s) <= now { stack_fire_due(page, s, now, false) }
         }
         io_mind_timers(page, io, 0);
         let at: u64 = pool_ld(lot + LOT_RESCUE_AT);
