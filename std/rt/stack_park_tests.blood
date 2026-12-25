@@ -339,6 +339,40 @@ priv fn chain_run(n: u64, steps: u64) -> u64 needs { std.tasks.Tasks } {
     if sum == n * (n - 1) / 2 { took } else { std.u64.MAX }
 }
 
+/// How many of eight jobs did not start within half a second of their fork, on a pool whose tokens all go from one job
+/// that computes to the next.
+priv fn newcomers_left() -> i32 {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        if !jobs_leave() { return 0 }
+        let end = std.rt.monotonic_ns() + 700_000_000
+        let begun = std.sync.Atomic.new<u64>(0)
+        let left: u64 = scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..4 * std.tasks.Tasks.width() {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { while std.rt.monotonic_ns() < end { compute_for(20_000_000); doze(100) } }
+                all.push_linear(move t)
+            }
+            doze(150_000)
+            for _ in 0..8u64 {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { let _ = begun.fetch_add(1, .AcqRel) }
+                all.push_linear(move t)
+            }
+            // This thread runs none of them itself.
+            doze(500_000)
+            let left = 8 - begun.load(.Acquire)
+            for t in move all { t.join_ok() }
+            left
+        }
+        left.to_i32()
+    }
+}
+
+@timeout(ms: 60000)
+test "new jobs get turns soon although each token goes from one job that computes to the next" {
+    if std.os.target_os() != 0 { return }
+    assert fresh_pool_child(4, 4, || -> i32 { newcomers_left() })? == 0
+}
+
 /// The same work as `chains` times [[chain_run]] by jobs that wait for nobody. How long it took.
 priv fn chain_alone(chains: u64, n: u64, steps: u64) -> u64 needs { std.tasks.Tasks } {
     let start = std.rt.monotonic_ns()

@@ -6253,7 +6253,10 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64, again: bool) {
         }
         if holds {
             let d: u64 = page_deque_at(page, slot);
-            let tick: u64 = rt_load_u64(d, DQ_TICK) + 1;
+            // After a job that computed for long, those that wait elsewhere are next: at one look in so many jobs they
+            // would wait for as many long ones.
+            let long: bool = pool_ld(pool_slot_stats_addr(page, slot) + ST_HOG_ON) != 0;
+            let tick: u64 = if long { POOL_INJ_POLL_TICK } else { rt_load_u64(d, DQ_TICK) + 1 };
             let local_ran: bool = if tick >= POOL_INJ_POLL_TICK {
                 rt_store_u64(d, DQ_TICK, 0);
                 pool_top_poll_on(page, slot, d) || pool_pop_run_on(page, slot, d, true)
